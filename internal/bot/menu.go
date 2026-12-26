@@ -2,32 +2,25 @@ package bot
 
 import (
 	"crypto/rand"
-	"database/sql"
 	"errors"
 	"fmt"
 	"html"
-	"net/url"
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/varyg1001/github_hooker_bot/internal/github"
+	"github.com/varyg1001/github_hooker_bot/internal/store"
+	"github.com/varyg1001/github_hooker_bot/internal/telegram"
 )
 
 const pageSize = 8
-
-type CallbackQuery struct {
-	ID   string `json:"id"`
-	Data string `json:"data"`
-	From struct {
-		ID int64 `json:"id"`
-	} `json:"from"`
-	Message Message `json:"message"`
-}
 
 // Only opaque, short-lived button IDs leave the server. The menu may live in
 // the owner's DM while the subscription always belongs to the original topic.
 type menu struct {
 	bot        *Bot
-	view, dest Destination
+	view, dest telegram.Destination
 	title      string
 	messageID  int64
 	expires    time.Time
@@ -71,13 +64,13 @@ func (m *menu) show(text string, rows ...[]choice) error {
 	}
 	b.pruneMenus()
 	id := rand.Text()
-	var keyboard [][]InlineKeyboardButton
+	var keyboard [][]telegram.Button
 	var actions []choice
 	for _, row := range rows {
-		var keys []InlineKeyboardButton
+		var keys []telegram.Button
 		for _, action := range row {
 			data := "m-" + id + "-" + strconv.Itoa(len(actions))
-			key := InlineKeyboardButton{Text: action.text}
+			key := telegram.Button{Text: action.text}
 			if action.private {
 				key.URL = "https://t.me/" + b.username + "?start=" + data
 			} else {
@@ -88,7 +81,7 @@ func (m *menu) show(text string, rows ...[]choice) error {
 		}
 		keyboard = append(keyboard, keys)
 	}
-	msg, err := b.sendOrEdit(m.view, m.messageID, text+m.context(), keyboard)
+	msg, err := b.send(m.view, m.messageID, text+m.context(), keyboard)
 	if err != nil {
 		return err
 	}
@@ -121,23 +114,19 @@ func (b *Bot) action(data string, private bool) (*menu, choice, bool) {
 
 func (b *Bot) openPrivate(data string) error {
 	m, a, ok := b.action(data, true)
-	owner := Destination{ChatID: b.config.OwnerID}
 	if !ok {
-		return b.post(owner, "Menu expired. Send /list again in the original chat.", nil)
+		return b.post(b.owner(), "Menu expired. Send /list again in the original chat.", nil)
 	}
-	dm := &menu{bot: b, view: owner, dest: m.dest, title: m.title}
+	dm := &menu{bot: b, view: b.owner(), dest: m.dest, title: m.title}
 	return a.run(dm)
 }
 
-func (b *Bot) handleUpdate(update Update) error {
+func (b *Bot) handleUpdate(update telegram.Update) error {
 	q := update.Callback
 	if q == nil {
 		return b.handle(update.Message)
 	}
-	answer := func(text string) error {
-		_, err := b.telegram("answerCallbackQuery", url.Values{"callback_query_id": {q.ID}, "text": {text}})
-		return err
-	}
+	answer := func(text string) error { return b.tg.AnswerCallback(q.ID, text) }
 	if b.config.OwnerID == "" || strconv.FormatInt(q.From.ID, 10) != b.config.OwnerID {
 		return answer("Only the bot owner can use this menu.")
 	}
@@ -176,7 +165,7 @@ func page(items []choice, n int, goTo func(*menu, int) error) [][]choice {
 }
 
 func (m *menu) home(n int, filter, notice string) error {
-	group, err := m.bot.groupMenu(m.dest.ChatID)
+	group, err := m.bot.store.GroupMenu(m.dest.ChatID)
 	if err != nil {
 		return err
 	}
@@ -188,7 +177,7 @@ func (m *menu) home(n int, filter, notice string) error {
 		}
 		return find(m)
 	}
-	watches, err := m.bot.watches(&m.dest)
+	watches, err := m.bot.store.Watches(&m.dest)
 	if err != nil {
 		return err
 	}
@@ -217,11 +206,11 @@ func (m *menu) home(n int, filter, notice string) error {
 
 func (m *menu) settings() error {
 	b := m.bot
-	group, err := b.groupMenu(m.dest.ChatID)
+	group, err := b.store.GroupMenu(m.dest.ChatID)
 	if err != nil {
 		return err
 	}
-	text := fmt.Sprintf("<b>Settings</b>\n\nCheck interval · %d seconds", b.config.Sleep)
+	text := fmt.Sprintf("<b>Settings</b>\n\nCheck interval · %d seconds", b.config.PollInterval)
 	backRow := []choice{button("Back", back)}
 	if m.dest.ChatID == b.config.OwnerID {
 		return m.show(text+"\nMenu visibility · Private", backRow)
@@ -244,7 +233,7 @@ func (m *menu) settings() error {
 }
 
 func (m *menu) setVisibility(group bool) error {
-	if _, err := m.bot.db.Exec("INSERT OR REPLACE INTO menu_settings(chat_id,group_mode) VALUES(?,?)", m.dest.ChatID, group); err != nil {
+	if err := m.bot.store.SetGroupMenu(m.dest.ChatID, group); err != nil {
 		return err
 	}
 	for id, other := range m.bot.menus {
@@ -256,7 +245,7 @@ func (m *menu) setVisibility(group bool) error {
 }
 
 func (m *menu) discover(filter string) error {
-	repos, warning := m.bot.repositories(filter)
+	repos, warning := m.bot.gh.Repositories(filter)
 	text := "<b>Select a repository</b>"
 	if filter != "" {
 		text += "\nSearch · " + short(filter, 60)
@@ -267,7 +256,7 @@ func (m *menu) discover(filter string) error {
 	if len(repos) == 0 && warning == "" {
 		text += "\n\nNo matching repositories."
 	}
-	watches, err := m.bot.watches(&m.dest)
+	watches, err := m.bot.store.Watches(&m.dest)
 	if err != nil {
 		return err
 	}
@@ -311,8 +300,8 @@ func (m *menu) failure(err error) error {
 
 var errStale = errors.New("This subscription has changed. Open /list again.")
 
-func (m *menu) manage(selected Watch) error {
-	watches, err := m.bot.watches(&m.dest)
+func (m *menu) manage(selected store.Watch) error {
+	watches, err := m.bot.store.Watches(&m.dest)
 	if err != nil {
 		return err
 	}
@@ -327,21 +316,21 @@ func (m *menu) manage(selected Watch) error {
 		} else if w.AccessError {
 			status = "Check access"
 		}
-		text := fmt.Sprintf("%s\n\nLast tracked · <a href=\"https://github.com/%s/commit/%s\">%s</a>\nNotifications · %s", display.label(), w.Repo, w.SHA, w.SHA[:7], status)
+		text := fmt.Sprintf("%s\n\nLast tracked · <a href=\"https://github.com/%s/commit/%s\">%s</a>\nNotifications · %s", label(display), w.Repo, w.SHA, w.SHA[:7], status)
 		change := func(m *menu) error {
-			info := m.bot.displayWatch(Watch{Repo: w.Repo})
-			return m.pickBranch(repository{FullName: w.Repo, DefaultBranch: info.Branch}, &w, func(m *menu) error { return m.manage(w) })
+			defaultBranch, _ := m.bot.gh.DefaultBranch(w.Repo)
+			return m.pickBranch(github.Repository{FullName: w.Repo, DefaultBranch: defaultBranch}, &w, func(m *menu) error { return m.manage(w) })
 		}
 		remove := func(m *menu) error {
-			return m.show("Stop watching "+display.label()+"?", []choice{button("Confirm unwatch", func(m *menu) error {
-				removed, err := m.bot.removeWatch(w)
+			return m.show("Stop watching "+label(display)+"?", []choice{button("Confirm unwatch", func(m *menu) error {
+				removed, err := m.bot.store.RemoveWatch(w)
 				if err != nil {
 					return err
 				}
 				if !removed {
 					return m.failure(errStale)
 				}
-				return m.home(0, "", "Stopped watching "+display.label())
+				return m.home(0, "", "Stopped watching "+label(display))
 			})}, []choice{button("Back", func(m *menu) error { return m.manage(w) })})
 		}
 		return m.show(text, []choice{button("Change branch", change)}, []choice{button(toggle, func(m *menu) error { return m.pause(w) })}, []choice{button("Unwatch", remove)}, []choice{button("Back", back)})
@@ -349,34 +338,30 @@ func (m *menu) manage(selected Watch) error {
 	return m.failure(errStale)
 }
 
-func (m *menu) pause(w Watch) error {
-	// Resuming starts at the current tip instead of replaying the paused interval.
-	var result sql.Result
+func (m *menu) pause(w store.Watch) error {
+	var ok bool
 	var err error
 	if w.Paused {
-		head, etag, readErr := m.bot.latest(Watch{Repo: w.Repo, Branch: w.Branch})
+		// Resuming starts at the current tip instead of replaying the paused interval.
+		head, etag, readErr := m.bot.gh.Latest(w.Repo, w.Branch, "")
 		if readErr != nil {
 			return m.failure(readErr)
 		}
-		result, err = m.bot.db.Exec(`UPDATE watches SET paused=0,sha=?,etag=?,access_error=0
-            WHERE chat_id=? AND topic_id=? AND repo=? AND branch=? AND paused=1`,
-			head.SHA, etag, m.dest.ChatID, m.dest.TopicID, w.Repo, w.Branch)
+		ok, err = m.bot.store.Resume(w, head.SHA, etag)
 	} else {
-		result, err = m.bot.db.Exec(`UPDATE watches SET paused=1
-            WHERE chat_id=? AND topic_id=? AND repo=? AND branch=? AND paused=0`,
-			m.dest.ChatID, m.dest.TopicID, w.Repo, w.Branch)
+		ok, err = m.bot.store.Pause(w)
 	}
 	if err != nil {
 		return err
 	}
-	if n, err := result.RowsAffected(); err != nil || n == 0 {
+	if !ok {
 		return m.failure(errStale)
 	}
 	return m.manage(w)
 }
 
-func (m *menu) pickBranch(repo repository, old *Watch, previous func(*menu) error) error {
-	branches, err := m.bot.branches(repo.FullName)
+func (m *menu) pickBranch(repo github.Repository, old *store.Watch, previous func(*menu) error) error {
+	branches, err := m.bot.gh.Branches(repo.FullName)
 	if err != nil {
 		return m.failure(err)
 	}
@@ -393,43 +378,39 @@ func (m *menu) pickBranch(repo repository, old *Watch, previous func(*menu) erro
 			name += " ✓"
 		}
 		items = append(items, button(name, func(m *menu) error {
-			return m.subscribe(Watch{Destination: m.dest, Repo: repo.FullName, Branch: branch}, old)
+			return m.subscribe(store.Watch{Destination: m.dest, Repo: repo.FullName, Branch: branch}, old)
 		}))
 	}
 	list := &picker{text: "<b>" + repo.FullName + "</b>\n\nSelect a branch", items: items, previous: previous}
 	return list.show(m, 0)
 }
 
-func (m *menu) subscribe(w Watch, old *Watch) error {
+func (m *menu) subscribe(w store.Watch, old *store.Watch) error {
 	b := m.bot
 	if old != nil && old.Branch == w.Branch {
 		return m.manage(*old)
 	}
-	head, etag, err := b.latest(w)
+	head, etag, err := b.gh.Latest(w.Repo, w.Branch, "")
 	if err != nil {
 		return m.failure(err)
 	}
-	var result sql.Result
+	var saved bool
 	if old == nil {
-		result, err = b.db.Exec(insertWatch+" ON CONFLICT DO NOTHING", m.dest.ChatID, m.dest.TopicID, w.Repo, w.Branch, head.SHA, etag, false)
+		w.SHA, w.ETag = head.SHA, etag
+		saved, err = b.store.AddWatch(w)
 	} else {
-		result, err = b.db.Exec(`UPDATE OR IGNORE watches SET branch=?,sha=?,etag=?,access_error=0
-        WHERE chat_id=? AND topic_id=? AND repo=? AND branch=?`, w.Branch, head.SHA, etag, m.dest.ChatID, m.dest.TopicID, w.Repo, old.Branch)
+		saved, err = b.store.ChangeBranch(*old, w.Branch, head.SHA, etag)
 	}
 	if err != nil {
 		return err
 	}
-	count, err := result.RowsAffected()
-	if err != nil {
-		return err
-	}
-	if count == 0 {
+	if !saved {
 		if old != nil {
 			return m.failure(errors.New("Branch already watched or subscription changed."))
 		}
 		return m.manage(w)
 	}
-	notice := "Watching " + b.displayWatch(w).label()
+	notice := "Watching " + label(b.displayWatch(w))
 	if m.view != m.dest {
 		if err := b.post(m.dest, notice, nil); err != nil {
 			notice += "\nCould not post confirmation. Check the bot's permissions in this chat."

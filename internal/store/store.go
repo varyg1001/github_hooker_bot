@@ -1,4 +1,6 @@
-package bot
+// Package store keeps subscriptions, menu settings and token preferences in
+// SQLite. Each database belongs to a single Telegram owner.
+package store
 
 import (
 	"database/sql"
@@ -10,22 +12,12 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-type Destination struct {
-	ChatID  string
-	TopicID int64
+type Store struct {
+	db *sql.DB
 }
 
-type Watch struct {
-	Destination Destination
-	Repo        string
-	Branch      string
-	SHA         string
-	ETag        string
-	Paused      bool
-	AccessError bool
-}
-
-func openDatabase(filename, owner string) (*sql.DB, error) {
+// Open creates or upgrades the database at filename for owner.
+func Open(filename, owner string) (*Store, error) {
 	if owner == "" {
 		return nil, errors.New("missing Telegram owner")
 	}
@@ -54,14 +46,16 @@ func openDatabase(filename, owner string) (*sql.DB, error) {
 	}
 	// A single writer also keeps the connection-specific busy timeout consistent.
 	db.SetMaxOpenConns(1)
-	if err := initDatabase(db, owner); err != nil {
+	if err := initSchema(db, owner); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("initialize database: %w", err)
 	}
-	return db, nil
+	return &Store{db: db}, nil
 }
 
-func initDatabase(db *sql.DB, owner string) error {
+func (s *Store) Close() error { return s.db.Close() }
+
+func initSchema(db *sql.DB, owner string) error {
 	for _, stmt := range []string{"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL"} {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
@@ -142,87 +136,4 @@ func migrateWatches(tx *sql.Tx, owner string) error {
 		return err
 	}
 	return nil
-}
-
-const insertWatch = `INSERT INTO watches(chat_id,topic_id,repo,branch,sha,etag,access_error) VALUES(?,?,?,?,?,?,?)`
-
-func (w Watch) valid() bool {
-	return validRepo(w.Repo) && validBranch(w.Branch) && shaPattern.MatchString(w.SHA)
-}
-
-func (b *Bot) watches(dest *Destination) ([]Watch, error) {
-	query := "SELECT chat_id,topic_id,repo,branch,sha,etag,access_error,paused FROM watches"
-	var args []any
-	if dest != nil {
-		query += " WHERE chat_id=? AND topic_id=?"
-		args = []any{dest.ChatID, dest.TopicID}
-	}
-	rows, err := b.db.Query(query+" ORDER BY repo,branch,chat_id,topic_id", args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var watches []Watch
-	for rows.Next() {
-		var w Watch
-		if err := rows.Scan(&w.Destination.ChatID, &w.Destination.TopicID, &w.Repo, &w.Branch, &w.SHA, &w.ETag, &w.AccessError, &w.Paused); err != nil {
-			return nil, err
-		}
-		if !w.valid() {
-			return nil, errors.New("invalid watch in database")
-		}
-		watches = append(watches, w)
-	}
-	return watches, rows.Err()
-}
-
-func (b *Bot) groupMenu(chat string) (bool, error) {
-	var enabled bool
-	err := b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM menu_settings WHERE chat_id=? AND group_mode=1)", chat).Scan(&enabled)
-	return enabled, err
-}
-
-func (b *Bot) removeWatch(w Watch) (bool, error) {
-	result, err := b.db.Exec("DELETE FROM watches WHERE chat_id=? AND topic_id=? AND repo=? AND branch=?", w.Destination.ChatID, w.Destination.TopicID, w.Repo, w.Branch)
-	if err != nil {
-		return false, err
-	}
-	n, err := result.RowsAffected()
-	if err != nil {
-		return false, err
-	}
-	if n > 0 {
-		if _, err := b.db.Exec("DELETE FROM repository_tokens WHERE repo=? AND NOT EXISTS(SELECT 1 FROM watches WHERE repo=?)", w.Repo, w.Repo); err != nil {
-			return true, err
-		}
-	}
-	return n > 0, nil
-}
-
-func (b *Bot) migrateChat(oldChat, newChat string) error {
-	if !validID(oldChat, false) || !validID(newChat, false) || oldChat == newChat {
-		return errors.New("invalid chat migration")
-	}
-	tx, err := b.db.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	for _, stmt := range []string{
-		"UPDATE OR IGNORE watches SET chat_id=? WHERE chat_id=?",
-		"UPDATE OR IGNORE menu_settings SET chat_id=? WHERE chat_id=?",
-	} {
-		if _, err := tx.Exec(stmt, newChat, oldChat); err != nil {
-			return err
-		}
-	}
-	for _, stmt := range []string{
-		"DELETE FROM watches WHERE chat_id=?",
-		"DELETE FROM menu_settings WHERE chat_id=?",
-	} {
-		if _, err := tx.Exec(stmt, oldChat); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
 }

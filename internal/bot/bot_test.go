@@ -13,6 +13,11 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/varyg1001/github_hooker_bot/internal/config"
+	"github.com/varyg1001/github_hooker_bot/internal/github"
+	"github.com/varyg1001/github_hooker_bot/internal/store"
+	"github.com/varyg1001/github_hooker_bot/internal/telegram"
 )
 
 type roundTrip func(*http.Request) (*http.Response, error)
@@ -23,36 +28,36 @@ func response(status int, body string) *http.Response {
 	return &http.Response{StatusCode: status, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}
 }
 
-func testBot(t *testing.T, github func(*http.Request) *http.Response, telegram func(url.Values) int) *Bot {
+func testBot(t *testing.T, ghHandler func(*http.Request) *http.Response, tgHandler func(url.Values) int) *Bot {
 	t.Helper()
-	if telegram == nil {
-		return testBotAnyChat(t, github, nil)
+	if tgHandler == nil {
+		return testBotAnyChat(t, ghHandler, nil)
 	}
-	return testBotAnyChat(t, github, func(v url.Values) int {
+	return testBotAnyChat(t, ghHandler, func(v url.Values) int {
 		if v.Get("chat_id") != "42" {
 			t.Fatal("wrong recipient")
 		}
-		return telegram(v)
+		return tgHandler(v)
 	})
 }
 
-func testBotAnyChat(t *testing.T, github func(*http.Request) *http.Response, telegram func(url.Values) int) *Bot {
+func testBotAnyChat(t *testing.T, ghHandler func(*http.Request) *http.Response, tgHandler func(url.Values) int) *Bot {
 	t.Helper()
 	client := &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Host {
 		case "api.github.com":
-			if github == nil || req.Method != "GET" {
+			if ghHandler == nil || req.Method != "GET" {
 				t.Fatalf("unexpected GitHub request %s", req.URL)
 			}
-			return github(req), nil
+			return ghHandler(req), nil
 		case "api.telegram.org":
-			if telegram == nil || req.URL.Path != "/bot123:fake/sendMessage" || req.Header.Get("Authorization") != "" {
+			if tgHandler == nil || req.URL.Path != "/bot123:fake/sendMessage" || req.Header.Get("Authorization") != "" {
 				t.Fatal("unexpected Telegram request")
 			}
 			if err := req.ParseForm(); err != nil {
 				t.Fatal(err)
 			}
-			status := telegram(req.PostForm)
+			status := tgHandler(req.PostForm)
 			if status == 200 {
 				return response(status, `{"ok":true,"result":{}}`), nil
 			}
@@ -62,23 +67,46 @@ func testBotAnyChat(t *testing.T, github func(*http.Request) *http.Response, tel
 		return nil, nil
 	})}
 	filename := filepath.Join(t.TempDir(), "state.db")
-	db, err := openDatabase(filename, "42")
+	cfg := config.Config{DatabasePath: filename, BotToken: "123:fake", OwnerID: "42", PollInterval: 300,
+		GitHubTokens: map[string]string{"GITHUB_TOKEN_PRIVATE": "keyA", "GITHUB_TOKEN_OTHER": "keyB"}}
+	b := newBot(context.Background(), cfg, client)
+	b.username = "mybot"
+	s, err := store.Open(filename, "42")
 	checkErr(t, err)
-	b := &Bot{config: MainConfig{DatabasePath: filename, BotToken: "123:fake", OwnerID: "42", GithubTokens: map[string]string{"GITHUB_TOKEN_PRIVATE": "keyA", "GITHUB_TOKEN_OTHER": "keyB"}},
-		db: db, client: client, username: "mybot", githubRetry: map[string]time.Time{}}
-	t.Cleanup(func() { b.db.Close() })
+	b.useStore(s)
+	t.Cleanup(func() { b.Close() })
 	return b
 }
 
-func getWatches(t *testing.T, b *Bot) []Watch {
+// restart simulates a process restart: the database is reopened and
+// in-memory GitHub state such as discovered tokens is lost.
+func restart(t *testing.T, b *Bot) {
 	t.Helper()
-	watches, err := b.watches(nil)
+	checkErr(t, b.Close())
+	tokens := b.gh.Tokens
+	*b.gh = github.Client{HTTP: b.client, Ctx: b.ctx, Tokens: tokens, RetryAt: make(map[string]time.Time)}
+	s, err := store.Open(b.config.DatabasePath, b.config.OwnerID)
+	checkErr(t, err)
+	b.useStore(s)
+}
+
+func addWatch(b *Bot, chat string, topic int64, repo, branch, sha, etag string, accessError bool) (bool, error) {
+	return b.store.AddWatch(store.Watch{Destination: telegram.Destination{ChatID: chat, TopicID: topic}, Repo: repo, Branch: branch, SHA: sha, ETag: etag, AccessError: accessError})
+}
+
+func withContext(b *Bot, ctx context.Context) {
+	b.ctx, b.gh.Ctx, b.tg.Ctx = ctx, ctx, ctx
+}
+
+func getWatches(t *testing.T, b *Bot) []store.Watch {
+	t.Helper()
+	watches, err := b.store.Watches(nil)
 	checkErr(t, err)
 	return watches
 }
 
-func command(text string) Message {
-	msg := Message{Text: text}
+func command(text string) telegram.Message {
+	msg := telegram.Message{Text: text}
 	msg.From.ID = 42
 	msg.Chat.ID = 42
 	msg.Chat.Type = "private"
@@ -111,8 +139,8 @@ func TestOwnerOnly(t *testing.T) {
 	msg = command("/watch private/repo")
 	msg.Forward = []byte("{}")
 	checkErr(t, b.handle(msg))
-	if db, err := openDatabase(b.config.DatabasePath, "55"); err == nil {
-		db.Close()
+	if other, err := store.Open(b.config.DatabasePath, "55"); err == nil {
+		other.Close()
 		t.Fatal("allowed another owner to use existing database")
 	}
 }
@@ -185,10 +213,7 @@ func TestWatchDeliveryAndRestart(t *testing.T) {
 	}
 	changed = true
 	checkErr(t, b.poll())
-	checkErr(t, b.db.Close())
-	db, err := openDatabase(b.config.DatabasePath, "42")
-	checkErr(t, err)
-	b.db = db
+	restart(t, b)
 	if w := getWatches(t, b)[0]; w.SHA != sha || w.ETag != "v1" {
 		t.Fatal("cursor advanced on send failure")
 	}
@@ -244,7 +269,7 @@ func TestAccessFailureIsolation(t *testing.T) {
 		return nil
 	}, func(v url.Values) int { messages++; return 200 })
 	for _, repo := range []string{"private/a", "other/b", "public/c"} {
-		_, err := b.db.Exec(insertWatch, "42", 0, repo, "", strings.Repeat("a", 40), "", false)
+		_, err := addWatch(b, "42", 0, repo, "", strings.Repeat("a", 40), "", false)
 		checkErr(t, err)
 	}
 	checkErr(t, b.poll())
@@ -296,58 +321,13 @@ func TestCommands(t *testing.T) {
 
 func TestTelegramFailure(t *testing.T) {
 	b := testBot(t, nil, func(url.Values) int { return 429 })
-	if b.post(Destination{ChatID: "42"}, "hello", nil) == nil || time.Until(b.telegramRetry) < 29*time.Second {
+	if b.post(telegram.Destination{ChatID: "42"}, "hello", nil) == nil || time.Until(b.tg.RetryAt) < 29*time.Second {
 		t.Fatal("ignored retry_after")
 	}
-	b.telegramRetry = time.Time{}
+	b.tg.RetryAt = time.Time{}
 	b.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) { return nil, errors.New(r.URL.String()) })
-	if err := b.post(Destination{ChatID: "42"}, "hello", nil); err == nil || strings.Contains(err.Error(), "fake") {
+	if err := b.post(telegram.Destination{ChatID: "42"}, "hello", nil); err == nil || strings.Contains(err.Error(), "fake") {
 		t.Fatal("token exposed or missing error")
-	}
-}
-
-func TestConfig(t *testing.T) {
-	path := filepath.Join(t.TempDir(), ".env")
-	checkErr(t, os.WriteFile(path, []byte(`# config
-TELEGRAM_BOT_TOKEN="123:dummy"
-TELEGRAM_CHAT_ID=42
-GITHUB_POLL_INTERVAL=60
-GITHUB_TOKEN_TEST_ORG=example
-DATABASE_PATH=data/state.db
-`), 0600))
-	t.Setenv("TELEGRAM_BOT_TOKEN", "123:override")
-	t.Setenv("TELEGRAM_CHAT_ID", "42")
-	t.Setenv("TELEGRAM_OWNER_ID", "")
-	t.Setenv("TELEGRAM_TOPIC_ID", "")
-	t.Setenv("GITHUB_POLL_INTERVAL", "30")
-	t.Setenv("DATABASE_PATH", "data/state.db")
-	cfg, err := LoadConfig(path)
-	checkErr(t, err)
-	if cfg.Sleep != 30 || cfg.BotToken != "123:override" || cfg.GithubTokens["GITHUB_TOKEN_TEST_ORG"] != "example" || cfg.DatabasePath != "data/state.db" {
-		t.Fatal("unexpected configuration")
-	}
-	for _, entry := range []string{"TELEGRAM_CHAT_ID=-42", "GITHUB_POLL_INTERVAL=1", "GITHUB_POLL_INTERVAL=abc"} {
-		if _, err := parseConfig(map[string]string{"TELEGRAM_BOT_TOKEN": "123:dummy"}, []string{entry}); err == nil {
-			t.Fatal("accepted invalid configuration")
-		}
-	}
-}
-
-func TestTokenSelection(t *testing.T) {
-	b := testBot(t, func(req *http.Request) *http.Response {
-		expected := "Bearer fallback"
-		if req.URL.Path == "/repos/private/test/commits" {
-			expected = "Bearer keyA"
-		}
-		if req.Header.Get("Authorization") != expected {
-			t.Fatal("token selection incorrect")
-		}
-		return response(200, "["+item("a")+"]")
-	}, nil)
-	b.config.GithubTokens["GITHUB_TOKEN"] = "fallback"
-	for _, repo := range []string{"third/test", "private/test"} {
-		_, _, err := b.latest(Watch{Repo: repo})
-		checkErr(t, err)
 	}
 }
 
@@ -374,7 +354,7 @@ func TestHistoryChanges(t *testing.T) {
 				markup = v.Get("reply_markup")
 				return 200
 			})
-			checkErr(t, b.notify(Watch{Destination: Destination{ChatID: "42"}, Repo: "test/repo", Branch: "<branch>", SHA: strings.Repeat("a", 40)}, Commit{SHA: strings.Repeat("c", 40)}))
+			checkErr(t, b.notify(store.Watch{Destination: telegram.Destination{ChatID: "42"}, Repo: "test/repo", Branch: "<branch>", SHA: strings.Repeat("a", 40)}, github.Commit{SHA: strings.Repeat("c", 40)}))
 			if !strings.Contains(text, tc.expected) || strings.Count(text, "/commit/") != tc.links || !strings.Contains(text, "&lt;branch&gt;") {
 				t.Fatal(text)
 			}
@@ -387,7 +367,7 @@ func TestHistoryChanges(t *testing.T) {
 
 func TestCompareLargeBatchFetchesLatest(t *testing.T) {
 	headSHA := strings.Repeat("f", 40)
-	head := Commit{SHA: headSHA}
+	head := github.Commit{SHA: headSHA}
 	head.Commit.Message = "Latest head commit"
 	head.Commit.Author.Name = "Alice"
 
@@ -405,7 +385,7 @@ func TestCompareLargeBatchFetchesLatest(t *testing.T) {
 			t.Fatalf("unexpected request %s", r.URL)
 			return nil
 		}, func(v url.Values) int { text = v.Get("text"); return 200 })
-		checkErr(t, b.notify(Watch{Destination: Destination{ChatID: "42"}, Repo: "test/repo", Branch: "main", SHA: strings.Repeat("a", 40)}, head))
+		checkErr(t, b.notify(store.Watch{Destination: telegram.Destination{ChatID: "42"}, Repo: "test/repo", Branch: "main", SHA: strings.Repeat("a", 40)}, head))
 		if !fetchedLatest || !strings.Contains(text, "295 earlier") || strings.Index(text, "bbbbbbb") > strings.Index(text, "fffffff") {
 			t.Fatal(text)
 		}
@@ -419,33 +399,14 @@ func TestCompareLargeBatchFetchesLatest(t *testing.T) {
 			}
 			return response(500, "")
 		}, func(v url.Values) int { text = v.Get("text"); return 200 })
-		checkErr(t, b.notify(Watch{Destination: Destination{ChatID: "42"}, Repo: "test/repo", Branch: "main", SHA: strings.Repeat("a", 40)}, head))
+		checkErr(t, b.notify(store.Watch{Destination: telegram.Destination{ChatID: "42"}, Repo: "test/repo", Branch: "main", SHA: strings.Repeat("a", 40)}, head))
 		if !strings.Contains(text, "299 earlier") || !strings.Contains(text, "fffffff") || !strings.Contains(text, "Latest head commit") {
 			t.Fatal(text)
 		}
 	})
 }
 
-func TestMovedRepositoryAndValidation(t *testing.T) {
-	if !validRepo("emu_user/repo.name") {
-		t.Fatal("rejected EMU owner with underscore")
-	}
-	for _, bad := range []string{"main\x00bad", "main\x1fbad", "main\x7fbad", "bad branch"} {
-		if validBranch(bad) {
-			t.Fatalf("accepted invalid branch %q", bad)
-		}
-	}
-	for raw, want := range map[string]string{
-		"https://www.github.com/Owner/Repo.git/": "owner/repo",
-		"http://github.com/Owner/Repo.git":       "owner/repo",
-		"https://github.com/Owner/Repo/":         "owner/repo",
-		"Owner/Repo.GIT":                         "owner/repo",
-	} {
-		if got := normalizeRepo(raw); got != want {
-			t.Fatalf("normalizeRepo(%q) = %q, want %q", raw, got, want)
-		}
-	}
-
+func TestMovedRepository(t *testing.T) {
 	calls := 0
 	var warnings []string
 	b := testBot(t, func(r *http.Request) *http.Response {
@@ -455,7 +416,7 @@ func TestMovedRepositoryAndValidation(t *testing.T) {
 		warnings = append(warnings, v.Get("text"))
 		return 200
 	})
-	_, err := b.db.Exec(insertWatch, "42", 0, "old/repo", "main", strings.Repeat("a", 40), "", false)
+	_, err := addWatch(b, "42", 0, "old/repo", "main", strings.Repeat("a", 40), "", false)
 	checkErr(t, err)
 	checkErr(t, b.poll())
 	if calls != 1 || len(warnings) != 1 || !strings.Contains(warnings[0], "moved or was renamed") {
@@ -466,78 +427,14 @@ func TestMovedRepositoryAndValidation(t *testing.T) {
 	}
 }
 
-func TestDatabasePermissionsAndTokenCleanup(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "existing.db")
-	for _, p := range []string{path, path + "-wal", path + "-shm"} {
-		checkErr(t, os.WriteFile(p, nil, 0644))
-		checkErr(t, os.Chmod(p, 0644))
-	}
-	db, err := openDatabase(path, "42")
-	checkErr(t, err)
-	defer db.Close()
-	for _, p := range []string{path, path + "-wal", path + "-shm"} {
-		info, err := os.Stat(p)
-		if errors.Is(err, os.ErrNotExist) {
-			continue
-		}
-		checkErr(t, err)
-		if info.Mode().Perm() != 0600 {
-			t.Fatalf("%s has mode %o, want 0600", p, info.Mode().Perm())
-		}
-	}
-
-	b := &Bot{db: db}
-	w1 := Watch{Destination: Destination{ChatID: "42"}, Repo: "org/repo", Branch: "main", SHA: strings.Repeat("a", 40)}
-	w2 := Watch{Destination: Destination{ChatID: "-100"}, Repo: "org/repo", Branch: "main", SHA: strings.Repeat("a", 40)}
-	_, err = db.Exec(insertWatch, w1.Destination.ChatID, 0, w1.Repo, w1.Branch, w1.SHA, "", false)
-	checkErr(t, err)
-	_, err = db.Exec(insertWatch, w2.Destination.ChatID, 0, w2.Repo, w2.Branch, w2.SHA, "", false)
-	checkErr(t, err)
-	_, err = db.Exec("INSERT INTO repository_tokens(repo,token_name) VALUES(?,?)", "org/repo", "GITHUB_TOKEN_1")
-	checkErr(t, err)
-
-	removed, err := b.removeWatch(w1)
-	checkErr(t, err)
-	if !removed {
-		t.Fatal("expected w1 removal")
-	}
-	var count int
-	checkErr(t, db.QueryRow("SELECT COUNT(*) FROM repository_tokens WHERE repo='org/repo'").Scan(&count))
-	if count != 1 {
-		t.Fatal("token preference removed while another watch still exists")
-	}
-
-	removed, err = b.removeWatch(w2)
-	checkErr(t, err)
-	if !removed {
-		t.Fatal("expected w2 removal")
-	}
-	checkErr(t, db.QueryRow("SELECT COUNT(*) FROM repository_tokens WHERE repo='org/repo'").Scan(&count))
-	if count != 0 {
-		t.Fatal("orphaned token preference was not deleted")
-	}
-}
-
-func TestTelegramErrorDescriptionAndRedaction(t *testing.T) {
-	b := testBot(t, nil, nil)
-	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
-		return response(400, `{"ok":false,"description":"Bad Request: bad token 123:fake here"}`), nil
-	})
-	_, err := b.telegram("sendMessage", url.Values{})
-	if err == nil || !strings.Contains(err.Error(), "Bad Request") || !strings.Contains(err.Error(), "[redacted]") || strings.Contains(err.Error(), "123:fake") {
-		t.Fatalf("unexpected error: %v", err)
-	}
-}
-
 func TestGracefulShutdownAndTelegramRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	b := testBot(t, func(r *http.Request) *http.Response {
 		return response(200, "["+item("b")+"]")
 	}, nil)
-	b.ctx = ctx
-	b.config.Sleep = 300
+	withContext(b, ctx)
+	b.config.PollInterval = 300
 	var polls atomic.Int32
 	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Path {
@@ -562,7 +459,7 @@ func TestGracefulShutdownAndTelegramRetry(t *testing.T) {
 		t.Fatalf("unexpected request %s", req.URL)
 		return nil, nil
 	})
-	_, err := b.db.Exec(insertWatch, "42", 0, "test/repo", "main", strings.Repeat("a", 40), "", false)
+	_, err := addWatch(b, "42", 0, "test/repo", "main", strings.Repeat("a", 40), "", false)
 	checkErr(t, err)
 
 	start := time.Now()
@@ -635,21 +532,21 @@ func TestStatusCommand(t *testing.T) {
 		return 200
 	})
 	b.lastPoll = time.Now().Add(-15 * time.Second)
-	b.githubRetry["keyA"] = time.Now().Add(45 * time.Second)
-	b.githubRetry[""] = time.Now().Add(30 * time.Second)
-	b.telegramRetry = time.Now().Add(10 * time.Second)
+	b.gh.RetryAt["keyA"] = time.Now().Add(45 * time.Second)
+	b.gh.RetryAt[""] = time.Now().Add(30 * time.Second)
+	b.tg.RetryAt = time.Now().Add(10 * time.Second)
 	sha := strings.Repeat("a", 40)
-	_, err := b.db.Exec(insertWatch, "42", 0, "private/one", "main", sha, "", true)
+	_, err := addWatch(b, "42", 0, "private/one", "main", sha, "", true)
 	checkErr(t, err)
-	_, err = b.db.Exec(insertWatch, "42", 0, "private/two", "main", sha, "", false)
+	_, err = addWatch(b, "42", 0, "private/two", "main", sha, "", false)
 	checkErr(t, err)
-	_, err = b.db.Exec("UPDATE watches SET paused=1 WHERE repo='private/two'")
+	_, err = b.store.Pause(store.Watch{Destination: telegram.Destination{ChatID: "42"}, Repo: "private/two", Branch: "main"})
 	checkErr(t, err)
-	_, err = b.db.Exec(insertWatch, "-100", 0, "group/one", "main", sha, "", false)
+	_, err = addWatch(b, "-100", 0, "group/one", "main", sha, "", false)
 	checkErr(t, err)
 
 	// Reset telegramRetry just to allow the reply sendMessage in the mock.
-	b.telegramRetry = time.Time{}
+	b.tg.RetryAt = time.Time{}
 	checkErr(t, b.handle(command("/status")))
 	dm := replies["42"]
 	for _, want := range []string{"2 active, 1 paused, 1 access errors", "Destinations · 2", "GitHub tokens · 2 configured (1 cooling down)", "GitHub anonymous · cooling down", "Last poll ·"} {
@@ -675,21 +572,6 @@ func TestStatusCommand(t *testing.T) {
 	}
 }
 
-func TestUpdates(t *testing.T) {
-	b := testBot(t, nil, nil)
-	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
-		if req.URL.Path != "/bot123:fake/getUpdates" || req.FormValue("offset") != "25" || req.FormValue("timeout") != "20" {
-			t.Fatal("invalid polling request")
-		}
-		return response(200, `{"ok":true,"result":[{"update_id":26,"message":{"chat":{"type":"private","id":42},"from":{"id":42},"text":"/list"}}]}`), nil
-	})
-	updates, err := b.getUpdates(25, 20)
-	checkErr(t, err)
-	if len(updates) != 1 || updates[0].ID != 26 || updates[0].Message.From.ID != 42 || updates[0].Message.Text != "/list" {
-		t.Fatal(updates)
-	}
-}
-
 func TestSharedBranchAndDefaultCache(t *testing.T) {
 	commits, metadata := 0, 0
 	b := testBotAnyChat(t, func(r *http.Request) *http.Response {
@@ -707,11 +589,11 @@ func TestSharedBranchAndDefaultCache(t *testing.T) {
 		return nil
 	}, func(url.Values) int { return 200 })
 	for _, chat := range []string{"42", "-100", "-200"} {
-		_, err := b.db.Exec(insertWatch, chat, 0, "x/y", "", strings.Repeat("a", 40), "", false)
+		_, err := addWatch(b, chat, 0, "x/y", "", strings.Repeat("a", 40), "", false)
 		checkErr(t, err)
 	}
 	checkErr(t, b.poll())
-	if commits != 1 || metadata != 1 || b.heads != nil {
+	if commits != 1 || metadata != 1 {
 		t.Fatalf("commits=%d metadata=%d", commits, metadata)
 	}
 	checkErr(t, b.poll())

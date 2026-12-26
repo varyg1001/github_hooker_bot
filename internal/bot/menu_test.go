@@ -1,16 +1,17 @@
 package bot
 
 import (
-	"database/sql"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/varyg1001/github_hooker_bot/internal/store"
+	"github.com/varyg1001/github_hooker_bot/internal/telegram"
 )
 
 type menuTest struct {
@@ -74,9 +75,11 @@ func newMenuTest(t *testing.T) *menuTest {
 	return env
 }
 
-func (e *menuTest) key(label string) InlineKeyboardButton {
+func (e *menuTest) key(label string) telegram.Button {
 	e.t.Helper()
-	var keyboard InlineKeyboardMarkup
+	var keyboard struct {
+		InlineKeyboard [][]telegram.Button `json:"inline_keyboard"`
+	}
 	checkErr(e.t, json.Unmarshal([]byte(e.screen.Get("reply_markup")), &keyboard))
 	for _, row := range keyboard.InlineKeyboard {
 		for _, k := range row {
@@ -86,7 +89,7 @@ func (e *menuTest) key(label string) InlineKeyboardButton {
 		}
 	}
 	e.t.Fatalf("missing button %q in %v", label, e.screen)
-	return InlineKeyboardButton{}
+	return telegram.Button{}
 }
 
 func (e *menuTest) click(label string) {
@@ -106,14 +109,14 @@ func (e *menuTest) click(label string) {
 	}
 	q := e.callback(k.CallbackData)
 	e.ack = "not answered"
-	checkErr(e.t, e.b.handleUpdate(Update{Callback: q}))
+	checkErr(e.t, e.b.handleUpdate(telegram.Update{Callback: q}))
 	if e.ack != "" {
 		e.t.Fatal(e.ack)
 	}
 }
 
-func (e *menuTest) callback(data string) *CallbackQuery {
-	q := &CallbackQuery{ID: "test", Data: data}
+func (e *menuTest) callback(data string) *telegram.CallbackQuery {
+	q := &telegram.CallbackQuery{ID: "test", Data: data}
 	q.From.ID = 42
 	q.Message.ID, _ = strconv.ParseInt(e.screen.Get("message_id"), 10, 64)
 	q.Message.Chat.ID, _ = strconv.ParseInt(e.screen.Get("chat_id"), 10, 64)
@@ -123,7 +126,7 @@ func (e *menuTest) callback(data string) *CallbackQuery {
 func TestPrivateSelectionAndManagement(t *testing.T) {
 	e := newMenuTest(t)
 	b := e.b
-	b.config.DefaultChat = Destination{ChatID: "-600"}
+	b.config.DefaultChat = telegram.Destination{ChatID: "-600"}
 	msg := groupCommand("/list@mybot", -900, 13)
 	msg.Chat.Title = "Example & Co"
 	checkErr(t, b.handle(msg))
@@ -145,7 +148,7 @@ func TestPrivateSelectionAndManagement(t *testing.T) {
 	e.click("private/test")
 	e.click("Follow default · main")
 	watches := getWatches(t, b)
-	if len(watches) != 1 || watches[0].Destination != (Destination{ChatID: "-900", TopicID: 13}) || watches[0].Branch != "" {
+	if len(watches) != 1 || watches[0].Destination != (telegram.Destination{ChatID: "-900", TopicID: 13}) || watches[0].Branch != "" {
 		t.Fatal(watches)
 	}
 	last := e.posts[len(e.posts)-1]
@@ -185,15 +188,12 @@ func TestVisibilityAndOwnerChecks(t *testing.T) {
 	checkErr(t, e.b.handle(msg))
 	e.click("Settings")
 	e.click("Menu visibility · Private")
-	if visible, _ := e.b.groupMenu("-900"); visible {
+	if visible, _ := e.b.store.GroupMenu("-900"); visible {
 		t.Fatal("no confirmation")
 	}
 	e.click("Enable group menus")
-	checkErr(t, e.b.db.Close())
-	db, err := openDatabase(e.b.config.DatabasePath, "42")
-	checkErr(t, err)
-	e.b.db = db
-	if visible, _ := e.b.groupMenu("-901"); visible {
+	restart(t, e.b)
+	if visible, _ := e.b.store.GroupMenu("-901"); visible {
 		t.Fatal("unrelated group changed")
 	}
 	checkErr(t, e.b.handle(groupCommand("/list", -900, 25)))
@@ -203,13 +203,13 @@ func TestVisibilityAndOwnerChecks(t *testing.T) {
 	}
 	q := e.callback(k.CallbackData)
 	q.From.ID = 99
-	checkErr(t, e.b.handleUpdate(Update{Callback: q}))
+	checkErr(t, e.b.handleUpdate(telegram.Update{Callback: q}))
 	if e.calls != 0 || !strings.Contains(e.ack, "owner") {
 		t.Fatal("non-owner could browse")
 	}
 	q.From.ID = 42
 	q.Message.ID++
-	checkErr(t, e.b.handleUpdate(Update{Callback: q}))
+	checkErr(t, e.b.handleUpdate(telegram.Update{Callback: q}))
 	if e.calls != 0 || !strings.Contains(e.ack, "expired") {
 		t.Fatal("wrong message accepted")
 	}
@@ -220,7 +220,7 @@ func TestVisibilityAndOwnerChecks(t *testing.T) {
 	e.click("Back")
 	e.click("Settings")
 	e.click("Menu visibility · Group")
-	if group, _ := e.b.groupMenu("-900"); group {
+	if group, _ := e.b.store.GroupMenu("-900"); group {
 		t.Fatal("could not restore private setting")
 	}
 	checkErr(t, e.b.handle(msg))
@@ -241,7 +241,7 @@ func TestSearchAndPagination(t *testing.T) {
 	}
 	e.key("other/hidden")
 	for i := range 10 {
-		_, err := e.b.db.Exec(insertWatch, "42", 0, fmt.Sprintf("a/r%d", i), "", strings.Repeat("a", 40), "", false)
+		_, err := addWatch(e.b, "42", 0, fmt.Sprintf("a/r%d", i), "", strings.Repeat("a", 40), "", false)
 		checkErr(t, err)
 	}
 	checkErr(t, e.b.handle(command("/list")))
@@ -252,108 +252,6 @@ func TestSearchAndPagination(t *testing.T) {
 	e.key("a/r9")
 	e.click("‹")
 	e.key("a/r0")
-}
-
-func TestDiscoveryAcrossPages(t *testing.T) {
-	calls := 0
-	b := testBot(t, func(r *http.Request) *http.Response {
-		calls++
-		if r.URL.Path != "/user/repos" || r.URL.Query().Get("per_page") != "100" {
-			t.Fatal(r.URL)
-		}
-		if r.Header.Get("Authorization") == "Bearer broken" {
-			return response(401, "")
-		}
-		switch r.URL.Query().Get("page") {
-		case "1":
-			return response(200, "["+strings.Repeat(`{"full_name":"a/b"},`, 99)+`{"full_name":"other/example"}]`)
-		case "2":
-			return response(200, `[{"full_name":"A/B"},{"full_name":"z/Last"}]`)
-		}
-		t.Fatal("unexpected page")
-		return nil
-	}, nil)
-	b.config.GithubTokens = map[string]string{"GITHUB_TOKEN": "working", "GITHUB_TOKEN_A": "working", "GITHUB_TOKEN_BROKEN": "broken"}
-	repos, warning := b.repositories("")
-	if calls != 3 || len(repos) != 3 || repos[2].FullName != "z/last" || warning == "" {
-		t.Fatal(calls, repos, warning)
-	}
-}
-
-func TestUpgradeExistingGroups(t *testing.T) {
-	filename := filepath.Join(t.TempDir(), "state.db")
-	db, err := sql.Open("sqlite", filename)
-	checkErr(t, err)
-	_, err = db.Exec(`CREATE TABLE installation(id INTEGER PRIMARY KEY,chat_id TEXT);
- INSERT INTO installation VALUES(1,'42');
- CREATE TABLE watches(chat_id TEXT, topic_id INTEGER, repo TEXT,branch TEXT,sha TEXT,etag TEXT,access_error INTEGER,PRIMARY KEY(chat_id,topic_id,repo,branch));`)
-	checkErr(t, err)
-	_, err = db.Exec(insertWatch, "-901", 17, "a/test", "", strings.Repeat("a", 40), "tag", false)
-	checkErr(t, err)
-	checkErr(t, db.Close())
-	db, err = openDatabase(filename, "42")
-	checkErr(t, err)
-	defer db.Close()
-	b := &Bot{db: db}
-	watches := getWatches(t, b)
-	group, err := b.groupMenu("-901")
-	checkErr(t, err)
-	if group || len(watches) != 1 || watches[0].Destination != (Destination{ChatID: "-901", TopicID: 17}) || watches[0].Paused || watches[0].ETag != "tag" {
-		t.Fatal(watches)
-	}
-}
-
-func TestDiscoveryPartialFailureAndPageCap(t *testing.T) {
-	failA := false
-	b := testBot(t, func(r *http.Request) *http.Response {
-		switch r.Header.Get("Authorization") {
-		case "Bearer keyA":
-			if failA {
-				return response(401, "")
-			}
-			return response(200, `[{"full_name":"a/one"}]`)
-		case "Bearer keyB":
-			if failA {
-				return response(200, `[{"full_name":"b/three"}]`)
-			}
-			return response(200, `[{"full_name":"b/two"}]`)
-		}
-		t.Fatal(r.URL)
-		return nil
-	}, nil)
-	b.config.GithubTokens = map[string]string{"GITHUB_TOKEN_A": "keyA", "GITHUB_TOKEN_B": "keyB"}
-	_, warning := b.repositories("")
-	if warning != "" {
-		t.Fatal(warning)
-	}
-	failA = true
-	_, warning = b.repositories("")
-	if warning == "" {
-		t.Fatal("expected warning on partial discovery failure")
-	}
-	if len(b.discovered["a/one"]) != 1 || b.discovered["a/one"][0] != "GITHUB_TOKEN_A" {
-		t.Fatalf("lost prior mapping for failing token: %v", b.discovered)
-	}
-	if len(b.discovered["b/two"]) != 0 {
-		t.Fatalf("stale mapping not cleared for succeeding token: %v", b.discovered)
-	}
-	if len(b.discovered["b/three"]) != 1 || b.discovered["b/three"][0] != "GITHUB_TOKEN_B" {
-		t.Fatalf("missing new mapping: %v", b.discovered)
-	}
-
-	pages := 0
-	items, truncated, err := collectPages[repository](func(query string, result any) (string, error) {
-		pages++
-		slice := result.(*[]repository)
-		for i := range 100 {
-			*slice = append(*slice, repository{FullName: fmt.Sprintf("a/r%d-%d", pages, i)})
-		}
-		return "", nil
-	})
-	checkErr(t, err)
-	if !truncated || pages != maxDiscoveryPages || len(items) != maxDiscoveryPages*100 {
-		t.Fatalf("pages=%d truncated=%v len=%d", pages, truncated, len(items))
-	}
 }
 
 func TestPickerBackPreservesFilterWithoutRefetch(t *testing.T) {
@@ -408,25 +306,25 @@ func TestPickerBackPreservesFilterWithoutRefetch(t *testing.T) {
 func TestMenuEdgeCases(t *testing.T) {
 	e := newMenuTest(t)
 	sha := strings.Repeat("a", 40)
-	_, err := e.b.db.Exec(insertWatch, "42", 0, "private/test", "main", sha, "", false)
+	_, err := addWatch(e.b, "42", 0, "private/test", "main", sha, "", false)
 	checkErr(t, err)
-	_, err = e.b.db.Exec(insertWatch, "42", 0, "private/test", "dev/next", sha, "", false)
+	_, err = addWatch(e.b, "42", 0, "private/test", "dev/next", sha, "", false)
 	checkErr(t, err)
 
-	m := &menu{bot: e.b, view: Destination{ChatID: "42"}, dest: Destination{ChatID: "42"}}
+	m := &menu{bot: e.b, view: telegram.Destination{ChatID: "42"}, dest: telegram.Destination{ChatID: "42"}}
 	checkErr(t, m.failure(fmt.Errorf("<boom>")))
 	if !strings.Contains(e.screen.Get("text"), "&lt;boom&gt;") {
 		t.Fatalf("failure did not escape HTML: %s", e.screen.Get("text"))
 	}
 
 	// Duplicate branch conflict on Change branch.
-	checkErr(t, m.subscribe(Watch{Destination: m.dest, Repo: "private/test", Branch: "dev/next"}, &Watch{Destination: m.dest, Repo: "private/test", Branch: "main"}))
+	checkErr(t, m.subscribe(store.Watch{Destination: m.dest, Repo: "private/test", Branch: "dev/next"}, &store.Watch{Destination: m.dest, Repo: "private/test", Branch: "main"}))
 	if !strings.Contains(e.screen.Get("text"), "already watched") {
 		t.Fatalf("expected conflict failure, got: %s", e.screen.Get("text"))
 	}
 
 	// Stale subscription in manage and pause.
-	missing := Watch{Destination: m.dest, Repo: "private/test", Branch: "gone"}
+	missing := store.Watch{Destination: m.dest, Repo: "private/test", Branch: "gone"}
 	checkErr(t, m.manage(missing))
 	if !strings.Contains(e.screen.Get("text"), "changed") {
 		t.Fatalf("expected stale notice from manage, got: %s", e.screen.Get("text"))

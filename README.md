@@ -234,11 +234,22 @@ The bot uses [Telegram long polling](https://core.telegram.org/bots/api#getupdat
 ## Development
 
 ```text
-cmd/github_hooker_bot/   main entrypoint and signal handling
-internal/bot/            config, SQLite storage, GitHub/Telegram clients, menus, and tests
+cmd/github_hooker_bot/   entrypoint: loads the config and stops cleanly on SIGINT/SIGTERM
+internal/config/         reads .env and the environment
+internal/telegram/       Bot API client and message types
+internal/github/         REST client, per-repository token choice and repository discovery
+internal/store/          SQLite schema, upgrades and queries for watches and settings
+internal/bot/            commands, menus and the polling loop that sends alerts
 ```
 
-This project was developed with AI assistance. Tests use simulated GitHub and Telegram responses and need no credentials.
+`bot` depends on the other four packages. `store` uses `github` for input validation and `telegram` for chat destinations. `github` and `telegram` know nothing about the rest, so each package can be tested on its own.
+
+```sh
+go vet ./...
+go test -race ./...
+```
+
+CI runs the same checks plus `govulncheck` and a Docker build. Tests use simulated GitHub and Telegram responses and temporary SQLite files, so they need no credentials. This project was developed with AI assistance.
 
 ## License
 

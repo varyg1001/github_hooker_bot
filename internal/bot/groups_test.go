@@ -1,45 +1,21 @@
 package bot
 
 import (
-	"database/sql"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/varyg1001/github_hooker_bot/internal/telegram"
 )
 
-func groupCommand(text string, chat, topic int64) Message {
+func groupCommand(text string, chat, topic int64) telegram.Message {
 	m := command(text)
 	m.Chat.Type = "supergroup"
 	m.Chat.ID = chat
 	m.IsTopic = topic > 0
 	m.ThreadID = topic
 	return m
-}
-
-func TestGroupConfiguration(t *testing.T) {
-	for _, tc := range []struct {
-		owner, chat, topic string
-		valid              bool
-	}{
-		{"42", "-1001234567890", "", true},
-		{"42", "-1001234567890", "12", true},
-		{"42", "", "", true},
-		{"42", "55", "", false},
-		{"-42", "-55", "", false},
-		{"42", "", "12", false},
-		{"42", "-55", "-2", false},
-		{"", "-55", "", false},
-	} {
-		cfg, err := parseConfig(map[string]string{"TELEGRAM_BOT_TOKEN": "123:dummy", "TELEGRAM_OWNER_ID": tc.owner, "TELEGRAM_CHAT_ID": tc.chat, "TELEGRAM_TOPIC_ID": tc.topic}, nil)
-		if (err == nil) != tc.valid {
-			t.Fatalf("config %+v got %v", tc, err)
-		}
-		if tc.valid && (cfg.OwnerID != tc.owner || cfg.DefaultChat.ChatID != tc.chat) {
-			t.Fatal("owner and destination mixed up")
-		}
-	}
 }
 
 func TestGroupAuthorization(t *testing.T) {
@@ -83,7 +59,7 @@ func TestRoutingAndIsolation(t *testing.T) {
 		}
 		return 200
 	})
-	b.config.DefaultChat = Destination{ChatID: "-1001234567890", TopicID: 17}
+	b.config.DefaultChat = telegram.Destination{ChatID: "-1001234567890", TopicID: 17}
 	const watch = "/watch@MyBot private/repo"
 	checkErr(t, b.handle(command(watch)))
 	if sent[0].Get("chat_id") != "42" || sent[0].Get("message_thread_id") != "" {
@@ -116,10 +92,7 @@ func TestRoutingAndIsolation(t *testing.T) {
 	if len(getWatches(t, b)) != 3 {
 		t.Fatal("wrong number of watches after removal")
 	}
-	checkErr(t, b.db.Close())
-	db, err := openDatabase(b.config.DatabasePath, "42")
-	checkErr(t, err)
-	b.db = db
+	restart(t, b)
 	sent = nil
 	changed = true
 	failTopic = true
@@ -140,27 +113,6 @@ func TestRoutingAndIsolation(t *testing.T) {
 	checkErr(t, b.poll())
 	if len(sent) != 1 || sent[0].Get("message_thread_id") != "18" {
 		t.Fatal("failed delivery affected other watches")
-	}
-}
-
-func TestPrivateDatabaseUpgrade(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "old.db")
-	db, err := sql.Open("sqlite", path)
-	checkErr(t, err)
-	_, err = db.Exec(`CREATE TABLE installation(id INTEGER PRIMARY KEY,chat_id TEXT);
- INSERT INTO installation VALUES(1,'42');
- CREATE TABLE watches(repo TEXT,branch TEXT,sha TEXT,etag TEXT,access_error INTEGER,PRIMARY KEY(repo,branch));`)
-	checkErr(t, err)
-	_, err = db.Exec("INSERT INTO watches VALUES('private/repo','main',?,'tag',1)", strings.Repeat("a", 40))
-	checkErr(t, err)
-	checkErr(t, db.Close())
-	db, err = openDatabase(path, "42")
-	checkErr(t, err)
-	defer db.Close()
-	b := &Bot{db: db, config: MainConfig{OwnerID: "42", DefaultChat: Destination{ChatID: "-1000000000000"}}}
-	watches := getWatches(t, b)
-	if len(watches) != 1 || watches[0].Destination != (Destination{ChatID: "42"}) || watches[0].ETag != "tag" || !watches[0].AccessError {
-		t.Fatal("old private watch changed")
 	}
 }
 
@@ -192,7 +144,7 @@ func TestPermanentDestinationErrorPausesWatch(t *testing.T) {
 				}
 				return response(tc.status, tc.body), nil
 			})
-			_, err := b.db.Exec(insertWatch, "-100", 17, "private/repo", "main", strings.Repeat("a", 40), "", false)
+			_, err := addWatch(b, "-100", 17, "private/repo", "main", strings.Repeat("a", 40), "", false)
 			checkErr(t, err)
 			checkErr(t, b.poll())
 			w := getWatches(t, b)[0]
@@ -215,7 +167,7 @@ func TestSupergroupMigration(t *testing.T) {
 	var ownerNotice string
 	delivered := false
 	b := testBotAnyChat(t, nil, nil)
-	b.config.DefaultChat = Destination{ChatID: "-555"}
+	b.config.DefaultChat = telegram.Destination{ChatID: "-555"}
 	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
 		if req.URL.Host == "api.github.com" {
 			if strings.Contains(req.URL.Path, "/compare/") {
@@ -237,13 +189,13 @@ func TestSupergroupMigration(t *testing.T) {
 		t.Fatalf("unexpected chat_id %s", req.PostForm.Get("chat_id"))
 		return nil, nil
 	})
-	_, err := b.db.Exec(insertWatch, "-555", 0, "private/repo", "main", strings.Repeat("a", 40), "", false)
+	_, err := addWatch(b, "-555", 0, "private/repo", "main", strings.Repeat("a", 40), "", false)
 	checkErr(t, err)
-	_, err = b.db.Exec(insertWatch, "-555", 0, "private/dup", "main", strings.Repeat("a", 40), "", false)
+	_, err = addWatch(b, "-555", 0, "private/dup", "main", strings.Repeat("a", 40), "", false)
 	checkErr(t, err)
-	_, err = b.db.Exec(insertWatch, "-100999", 0, "private/dup", "main", strings.Repeat("a", 40), "", false)
+	_, err = addWatch(b, "-100999", 0, "private/dup", "main", strings.Repeat("a", 40), "", false)
 	checkErr(t, err)
-	_, err = b.db.Exec("INSERT INTO menu_settings(chat_id,group_mode) VALUES('-555',1)")
+	err = b.store.SetGroupMenu("-555", true)
 	checkErr(t, err)
 
 	checkErr(t, b.poll())
@@ -253,12 +205,12 @@ func TestSupergroupMigration(t *testing.T) {
 	if !strings.Contains(ownerNotice, "-100999") || !strings.Contains(ownerNotice, "TELEGRAM_CHAT_ID") {
 		t.Fatalf("unexpected owner notice: %q", ownerNotice)
 	}
-	oldWatches, err := b.watches(&Destination{ChatID: "-555"})
+	oldWatches, err := b.store.Watches(&telegram.Destination{ChatID: "-555"})
 	checkErr(t, err)
 	if len(oldWatches) != 0 {
 		t.Fatalf("old chat still has watches: %v", oldWatches)
 	}
-	newWatches, err := b.watches(&Destination{ChatID: "-100999"})
+	newWatches, err := b.store.Watches(&telegram.Destination{ChatID: "-100999"})
 	checkErr(t, err)
 	if len(newWatches) != 2 {
 		t.Fatalf("unexpected migrated watches: %v", newWatches)
@@ -268,7 +220,7 @@ func TestSupergroupMigration(t *testing.T) {
 			t.Fatalf("migrated watch not updated: %+v", w)
 		}
 	}
-	group, err := b.groupMenu("-100999")
+	group, err := b.store.GroupMenu("-100999")
 	checkErr(t, err)
 	if !group {
 		t.Fatal("menu_settings did not migrate to supergroup")

@@ -1,4 +1,4 @@
-package bot
+package github
 
 import (
 	"fmt"
@@ -6,7 +6,7 @@ import (
 	"strings"
 )
 
-type repository struct {
+type Repository struct {
 	FullName      string `json:"full_name"`
 	DefaultBranch string `json:"default_branch"`
 }
@@ -30,26 +30,30 @@ func collectPages[T any](get func(query string, result any) (string, error)) ([]
 	return all, true, nil
 }
 
-func (b *Bot) repositories(filter string) ([]repository, string) {
-	tokens := b.tokenNames("", "")
+// Repositories lists every repository the configured tokens can see whose
+// name contains filter. It also records which tokens list each repository,
+// so later reads try those first. The warning is for the user.
+func (c *Client) Repositories(filter string) ([]Repository, string) {
+	tokens := c.tokenNames("", "")
 	if len(tokens) == 0 {
 		return nil, "Set a GitHub token to browse repositories, or use /watch owner/repo."
 	}
-	repos := map[string]repository{}
+	repos := map[string]Repository{}
 	warning := ""
 	truncatedAny := false
-	discovered := make(map[string][]string, len(b.discovered))
-	for name, keys := range b.discovered {
+	discovered := make(map[string][]string, len(c.discovered))
+	for name, keys := range c.discovered {
 		discovered[name] = slices.Clone(keys)
 	}
 	filter = strings.ToLower(filter)
 	for _, key := range tokens {
-		items, truncated, err := collectPages[repository](func(query string, result any) (string, error) {
-			return b.githubAPI(b.config.GithubTokens[key], "user/repos"+query, "", result)
+		items, truncated, err := collectPages[Repository](func(query string, result any) (string, error) {
+			return c.API(c.Tokens[key], "user/repos"+query, "", result)
 		})
 		if err != nil {
 			warning = "Some repositories could not be loaded. Check token access and rate limits."
 		} else {
+			// A complete listing replaces what this token listed before.
 			for name, keys := range discovered {
 				keys = slices.DeleteFunc(keys, func(k string) bool { return k == key })
 				if len(keys) == 0 {
@@ -59,12 +63,10 @@ func (b *Bot) repositories(filter string) ([]repository, string) {
 				}
 			}
 		}
-		if truncated {
-			truncatedAny = true
-		}
+		truncatedAny = truncatedAny || truncated
 		for _, r := range items {
 			name := strings.ToLower(r.FullName)
-			if !validRepo(name) {
+			if !ValidRepo(name) {
 				continue
 			}
 			if !slices.Contains(discovered[name], key) {
@@ -80,28 +82,29 @@ func (b *Bot) repositories(filter string) ([]repository, string) {
 	if truncatedAny && warning == "" {
 		warning = "Showing the first 2,000 repositories per token. Use /list keyword or /watch owner/repo."
 	}
-	b.discovered = discovered
-	result := make([]repository, 0, len(repos))
+	c.discovered = discovered
+	result := make([]Repository, 0, len(repos))
 	for _, r := range repos {
 		result = append(result, r)
 	}
-	slices.SortFunc(result, func(a, b repository) int { return strings.Compare(a.FullName, b.FullName) })
+	slices.SortFunc(result, func(a, b Repository) int { return strings.Compare(a.FullName, b.FullName) })
 	return result, warning
 }
 
-func (b *Bot) branches(repo string) ([]string, error) {
+// Branches lists branch names, led by "" for following the default branch.
+func (c *Client) Branches(repo string) ([]string, error) {
 	type branch struct {
 		Name string `json:"name"`
 	}
 	items, _, err := collectPages[branch](func(query string, result any) (string, error) {
-		return b.github(repo, "branches"+query, "", result)
+		return c.Repo(repo, "branches"+query, "", result)
 	})
 	if err != nil {
 		return nil, err
 	}
 	names := []string{""} // Keep following GitHub's default even if it is renamed.
 	for _, item := range items {
-		if item.Name != "" && validBranch(item.Name) {
+		if item.Name != "" && ValidBranch(item.Name) {
 			names = append(names, item.Name)
 		}
 	}

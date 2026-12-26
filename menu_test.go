@@ -273,8 +273,7 @@ func TestDiscoveryAcrossPages(t *testing.T) {
 		t.Fatal("unexpected page")
 		return nil
 	}, nil)
-	b.config.GithubToken = "working"
-	b.config.GithubTokens = map[string]string{"a": "working", "broken": "broken"}
+	b.config.GithubTokens = map[string]string{"GITHUB_TOKEN": "working", "GITHUB_TOKEN_A": "working", "GITHUB_TOKEN_BROKEN": "broken"}
 	repos, warning := b.repositories("")
 	if calls != 3 || len(repos) != 3 || repos[2].FullName != "z/last" || warning == "" {
 		t.Fatal(calls, repos, warning)

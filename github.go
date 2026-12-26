@@ -32,12 +32,13 @@ type Comparison struct {
 }
 
 var (
-	ownerPattern = regexp.MustCompile(`^[a-z0-9-]{1,39}$`)
-	repoPattern  = regexp.MustCompile(`^[a-z0-9_.-]{1,100}$`)
-	shaPattern   = regexp.MustCompile(`^[a-f0-9]{40}([a-f0-9]{24})?$`)
-	errAccess    = errors.New("check repository, branch and token access")
-	errRateLimit = errors.New("GitHub rate limit reached, retrying later")
-	errNotFound  = fmt.Errorf("GitHub 404: %w", errAccess)
+	ownerPattern  = regexp.MustCompile(`^[a-z0-9-]{1,39}$`)
+	repoPattern   = regexp.MustCompile(`^[a-z0-9_.-]{1,100}$`)
+	shaPattern    = regexp.MustCompile(`^[a-f0-9]{40}([a-f0-9]{24})?$`)
+	errAccess     = errors.New("check repository, branch and token access")
+	errInvalidRef = fmt.Errorf("empty repository or invalid branch: %w", errAccess)
+	errRateLimit  = errors.New("GitHub rate limit reached, retrying later")
+	errNotFound   = fmt.Errorf("GitHub 404: %w", errAccess)
 )
 
 func validRepo(repo string) bool {
@@ -47,19 +48,6 @@ func validRepo(repo string) bool {
 
 func validBranch(branch string) bool {
 	return len(branch) <= 200 && !strings.ContainsAny(branch, " \r\n\t")
-}
-
-func (b *Bot) repoToken(repo string) string {
-	owner, _, _ := strings.Cut(repo, "/")
-	token := b.config.GithubTokens[owner]
-	if token == "" {
-		token = b.config.GithubToken
-	}
-	return token
-}
-
-func (b *Bot) github(repo, path, etag string, result any) (string, error) {
-	return b.githubAPI(b.repoToken(repo), "repos/"+repo+"/"+path, etag, result)
 }
 
 func (b *Bot) githubAPI(token, path, etag string, result any) (string, error) {
@@ -113,8 +101,10 @@ func (b *Bot) githubAPI(token, path, etag string, result any) (string, error) {
 		}
 		b.githubRetry[token] = retry
 		return "", errRateLimit
-	case http.StatusUnauthorized, http.StatusConflict, http.StatusUnprocessableEntity:
+	case http.StatusUnauthorized:
 		return "", errAccess
+	case http.StatusConflict, http.StatusUnprocessableEntity:
+		return "", errInvalidRef
 	default:
 		return "", fmt.Errorf("GitHub HTTP %d", resp.StatusCode)
 	}
@@ -158,7 +148,7 @@ func short(text string, limit int) string {
 func (b *Bot) displayWatch(w Watch) Watch {
 	if w.Branch == "" {
 		var info repository
-		if _, err := b.githubAPI(b.repoToken(w.Repo), "repos/"+w.Repo, "", &info); err == nil && validBranch(info.DefaultBranch) {
+		if _, err := b.github(w.Repo, "", "", &info); err == nil && validBranch(info.DefaultBranch) {
 			w.Branch = info.DefaultBranch
 		}
 	}

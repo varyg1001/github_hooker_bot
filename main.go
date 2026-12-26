@@ -16,6 +16,7 @@ type Bot struct {
 	db            *sql.DB
 	client        *http.Client
 	username      string
+	discovered    map[string][]string
 	githubRetry   map[string]time.Time
 	telegramRetry time.Time
 }

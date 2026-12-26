@@ -62,7 +62,7 @@ func testBotAnyChat(t *testing.T, github func(*http.Request) *http.Response, tel
 	filename := filepath.Join(t.TempDir(), "state.db")
 	db, err := openDatabase(filename, "42")
 	checkErr(t, err)
-	b := &Bot{config: MainConfig{DatabasePath: filename, BotToken: "123:fake", OwnerID: "42", GithubTokens: map[string]string{"private": "keyA", "other": "keyB"}},
+	b := &Bot{config: MainConfig{DatabasePath: filename, BotToken: "123:fake", OwnerID: "42", GithubTokens: map[string]string{"GITHUB_TOKEN_PRIVATE": "keyA", "GITHUB_TOKEN_OTHER": "keyB"}},
 		db: db, client: client, username: "mybot", githubRetry: map[string]time.Time{}}
 	t.Cleanup(func() { b.db.Close() })
 	return b
@@ -321,7 +321,7 @@ DATABASE_PATH=data/state.db
 	t.Setenv("DATABASE_PATH", "data/state.db")
 	cfg, err := getMainConfig(path)
 	checkErr(t, err)
-	if cfg.Sleep != 30 || cfg.BotToken != "123:override" || cfg.GithubTokens["test-org"] != "example" || cfg.DatabasePath != "data/state.db" {
+	if cfg.Sleep != 30 || cfg.BotToken != "123:override" || cfg.GithubTokens["GITHUB_TOKEN_TEST_ORG"] != "example" || cfg.DatabasePath != "data/state.db" {
 		t.Fatal("unexpected configuration")
 	}
 	for _, entry := range []string{"TELEGRAM_CHAT_ID=-42", "GITHUB_POLL_INTERVAL=1", "GITHUB_POLL_INTERVAL=abc"} {
@@ -371,7 +371,7 @@ func TestTokenSelection(t *testing.T) {
 		}
 		return response(200, "["+item("a")+"]")
 	}, nil)
-	b.config.GithubToken = "fallback"
+	b.config.GithubTokens["GITHUB_TOKEN"] = "fallback"
 	for _, repo := range []string{"third/test", "private/test"} {
 		_, _, err := b.latest(Watch{Repo: repo})
 		checkErr(t, err)

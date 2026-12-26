@@ -76,11 +76,11 @@ Command replies, including `/latest`, go back to the chat or topic where you sen
 
 ## Test a private repository
 
-Each self-hosted instance reads its own tokens from the environment. A single fine-grained token can cover several repositories under the same owner. For another organization, create a separate token and set its owner-specific variable, e.g. `GITHUB_TOKEN_MY_ORG` for `my-org`.
+Each self-hosted instance reads its own tokens from the environment. A single fine-grained token can cover several repositories under the same owner. For a different owner, create another token. You can also use separate tokens for different repositories in the same organization.
 
 1. Send `/start` privately to your bot. During setup it only returns the sender's numeric ID. No one can claim ownership through Telegram. Save your own ID as `TELEGRAM_OWNER_ID`.
 2. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new?name=github_hooker_bot&contents=read) for the repository owner. Choose **Only select repositories** and include a private test repository that has at least one commit. Grant **Contents → Read-only**. Organizations may require approval. See [GitHub's token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) and [commit permissions](https://docs.github.com/en/rest/commits/commits).
-3. Put the token in `GITHUB_TOKEN` or the matching owner variable. Set `GITHUB_POLL_INTERVAL=30` for a short test and restart the bot.
+3. Put the token in `GITHUB_TOKEN` or a numbered variable such as `GITHUB_TOKEN_1`. Set `GITHUB_POLL_INTERVAL=30` for a short test and restart the bot.
 4. Send `/latest owner/repo`, then `/watch owner/repo` with your actual repository name. Both should show the current commit. Check `/list` for one subscription.
 5. Push a small change to the default branch. Expect one alert with a linked commit and comparison button after the next check. Restart the bot. The watch should remain in `/list` without replaying the alert.
 6. Send `/unwatch owner/repo` to clean up. Set the interval back to 300 and restart for normal use.
@@ -97,16 +97,26 @@ The binary reads simple `KEY=value` lines from `.env`. Process environment varia
 | `TELEGRAM_OWNER_ID` | Positive Telegram user ID authorized to manage subscriptions |
 | `TELEGRAM_CHAT_ID` | Optional default group for commands sent in a DM. A legacy positive ID alone still sets the private owner |
 | `TELEGRAM_TOPIC_ID` | Optional positive topic number in the default group |
-| `GITHUB_TOKEN` | Optional fallback token for all GitHub API requests without a matching owner token |
-| `GITHUB_TOKEN_VARYG1001` | Example override for `varyg1001/*`. Replace hyphens with underscores, e.g. `GITHUB_TOKEN_MY_ORG` for `my-org` |
+| `GITHUB_TOKEN` | Optional default token |
+| `GITHUB_TOKEN_1`, `GITHUB_TOKEN_2`, `GITHUB_TOKEN_MY_ORG` | Optional extra tokens. Use numbers or descriptive labels. Existing owner-specific names still work. |
 | `GITHUB_POLL_INTERVAL` | Seconds between checks, 15 to 86400, default 300 |
 | `DATABASE_PATH` | SQLite file, default `data/github_hooker_bot.db`. Keep it under `data/` for Docker persistence |
 
-Without a matching or fallback token the bot checks public repositories anonymously. Never paste tokens into Telegram. The bot sends commit subjects, author names, branch names and links to Telegram, including for private projects. Keep the environment file and data directory private.
+### Automatic GitHub token selection
+
+Keep your existing variable names. To add another token, use an unused `GITHUB_TOKEN_*` variable and restart the bot. Open a fresh `/list` menu after restarting.
+
+The picker remembers which tokens listed each repository. After a successful branch or commit read, SQLite stores the variable name for that repository. Token values stay out of SQLite. The bot uses the saved preference across restarts, including for branch selection, commit checks and comparisons.
+
+If there is no saved preference, the bot tries credentials that listed the repository first. An owner name such as `GITHUB_TOKEN_MY_ORG` gives a preference for `my-org` but does not restrict that token to a particular owner. Direct commands also work without opening the picker. Public repositories can still be checked anonymously.
+
+On access errors, the bot tries other configured tokens once each. Rate limits and network errors do not trigger credential switching. If a repository appears in the menu but still returns 404, verify that a token covers that repository, has **Contents → Read-only**, and has any required organization approval.
+
+Never paste tokens into Telegram. The bot sends commit subjects, author names, branch names and links to Telegram, including for private projects. Keep the environment file and data directory private.
 
 ### Upgrading from JSON
 
-Copy the old `bot_token`, private `chat_id` and `sleep` values into `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID` and `GITHUB_POLL_INTERVAL` respectively. Move each `github_tokens` entry to its owner-specific variable. The first startup with a configured Telegram owner automatically imports a matching `cache.json` beside the new database. The old file remains unchanged. Each database belongs to one Telegram ID. To switch accounts, use a separate data directory without the old cache.
+Copy the old `bot_token`, private `chat_id` and `sleep` values into `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID` and `GITHUB_POLL_INTERVAL` respectively. Move each `github_tokens` entry to a separate `GITHUB_TOKEN_*` variable. The first startup with a configured Telegram owner automatically imports a matching `cache.json` beside the new database. The old file remains unchanged. Each database belongs to one Telegram ID. To switch accounts, use a separate data directory without the old cache.
 
 ## Commands
 

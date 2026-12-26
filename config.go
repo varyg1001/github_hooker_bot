@@ -15,12 +15,13 @@ type MainConfig struct {
 	OwnerID      string
 	DefaultChat  Destination
 	Sleep        int
-	GithubToken  string
 	GithubTokens map[string]string
 	DatabasePath string
 }
 
 var tokenPattern = regexp.MustCompile(`^[0-9]+:[a-zA-Z0-9_-]+$`)
+
+var githubTokenName = regexp.MustCompile(`^GITHUB_TOKEN(_[A-Za-z0-9_-]+)?$`)
 
 func getMainConfig(filename string) (MainConfig, error) {
 	// Keep the process environment authoritative, including explicitly empty values.
@@ -63,7 +64,6 @@ func parseConfig(values map[string]string, environ []string) (MainConfig, error)
 		BotToken:     values["TELEGRAM_BOT_TOKEN"],
 		OwnerID:      values["TELEGRAM_OWNER_ID"],
 		Sleep:        300,
-		GithubToken:  values["GITHUB_TOKEN"],
 		GithubTokens: make(map[string]string),
 		DatabasePath: values["DATABASE_PATH"],
 	}
@@ -102,14 +102,13 @@ func parseConfig(values map[string]string, environ []string) (MainConfig, error)
 		config.DatabasePath = "data/github_hooker_bot.db"
 	}
 	for key, token := range values {
-		if !strings.HasPrefix(key, "GITHUB_TOKEN_") || token == "" {
+		if token == "" || (key != "GITHUB_TOKEN" && !strings.HasPrefix(key, "GITHUB_TOKEN_")) {
 			continue
 		}
-		owner := strings.ToLower(strings.ReplaceAll(strings.TrimPrefix(key, "GITHUB_TOKEN_"), "_", "-"))
-		if !ownerPattern.MatchString(owner) || config.GithubTokens[owner] != "" {
-			return config, errors.New("invalid or duplicate GITHUB_TOKEN_ owner")
+		if !githubTokenName.MatchString(key) {
+			return config, errors.New("invalid GITHUB_TOKEN_ variable name")
 		}
-		config.GithubTokens[owner] = token
+		config.GithubTokens[key] = token
 	}
 	return config, nil
 }

@@ -12,52 +12,69 @@ Send `/watch varyg1001/nyaa-rss-to-tg` to follow the default branch. The bot con
 
 Each summary links to individual commits and has buttons for the repository and comparison. It shows the latest five subjects for larger batches.
 
-## Docker Compose
+## Quick start
 
-1. Create a dedicated bot with [@BotFather](https://t.me/BotFather) using `/newbot`. Keep the token private.
-2. In the project directory, prepare the config and persistent cache directory.
+Create a dedicated bot with [@BotFather](https://t.me/BotFather) using `/newbot`. In a fresh checkout, prepare the config and persistent database directory.
 
-   ```sh
-   cp config.json.example config.json
-   chmod 600 config.json
-   mkdir -p data
-   chmod 700 data
-   ```
+```sh
+test -e .env || cp .env.example .env
+chmod 600 .env
+mkdir -p data
+chmod 700 data
+```
 
-3. Put your Telegram token in `bot_token`. Leave `chat_id` empty on the first run. If your Linux user or group ID differs from 1000, run `printf 'BOT_UID=%s\nBOT_GID=%s\n' "$(id -u)" "$(id -g)" > .env` in a fresh checkout so the container can read the config and write its cache.
-4. Start the bot.
+Set `TELEGRAM_BOT_TOKEN` in `.env`. Leave `TELEGRAM_CHAT_ID` blank for the first run. Choose one way to start the bot.
 
-   ```sh
-   docker compose up -d --build
-   docker compose logs -f
-   ```
+### Docker Compose
 
-5. Send `/start` privately to your bot. During setup it only returns the sender's numeric ID. No one can claim ownership through Telegram. Copy your own ID into `chat_id` as a string, add any GitHub tokens, then run `docker compose up -d --force-recreate`.
-6. Send `/latest varyg1001/nyaa-rss-to-tg` as a quick check, then use `/watch` for each repository.
+```sh
+docker compose up -d --build
+docker compose logs -f
+```
+
+The container defaults to UID and GID 1000. If your Linux IDs differ, set `BOT_UID` and `BOT_GID` in `.env` to the values of `id -u` and `id -g` so it can write to `data/`. After editing `.env`, run `docker compose up -d --force-recreate`.
+
+### Local Go build
+
+Use Go 1.24 or newer. The first run downloads the [pure Go SQLite driver](https://pkg.go.dev/modernc.org/sqlite) and its dependencies. The automated tests use temporary SQLite files and simulated HTTP responses. They require no tokens.
+
+```sh
+go mod tidy
+go test -v ./...
+go run .
+```
+
+Stop the process with Ctrl+C and run `go run .` again after editing `.env`. To produce a standalone binary, run `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" .`.
+
+## Test a private repository
+
+1. Send `/start` privately to your bot. During setup it only returns the sender's numeric ID. No one can claim ownership through Telegram. Save your own ID as `TELEGRAM_CHAT_ID`.
+2. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new) for the repository owner. Select a private test repository that has at least one commit. Grant **Contents → Read-only**. Organizations may require approval. See [GitHub's token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) and [commit permissions](https://docs.github.com/en/rest/commits/commits).
+3. Put the token in `GITHUB_TOKEN` or the matching owner variable. Set `GITHUB_POLL_INTERVAL=30` for a short test and restart the bot.
+4. Send `/latest owner/repo`, then `/watch owner/repo` with your actual repository name. Both should show the current commit. Check `/list` for one subscription.
+5. Push a small change to the default branch. Expect one alert with a linked commit and comparison button after the next check. Restart the bot. The watch should remain in `/list` without replaying the alert.
+6. Send `/unwatch owner/repo` to clean up. Set the interval back to 300 and restart for normal use.
+
+For a separate test branch, create the branch first, then include its name in both commands, for example `/watch owner/repo bot-test` and `/unwatch owner/repo bot-test`.
 
 ## Configuration
 
-Example `config.json` with two GitHub owners. Replace the sample values locally.
+The binary reads simple `KEY=value` lines from `.env`. Process environment variables take precedence. Keep comments on separate lines.
 
-```json
-{
-  "bot_token": "123456789:replace_me",
-  "chat_id": "123456789",
-  "sleep": 300,
-  "github_tokens": {
-    "your-username": "replace_with_personal_token",
-    "your-organization": "replace_with_org_token"
-  }
-}
-```
+| Variable | Purpose |
+| --- | --- |
+| `TELEGRAM_BOT_TOKEN` | Required BotFather token |
+| `TELEGRAM_CHAT_ID` | Owner's positive Telegram user ID. Leave blank for setup only |
+| `GITHUB_TOKEN` | Optional fallback token for all GitHub API requests without a matching owner token |
+| `GITHUB_TOKEN_VARYG1001` | Example override for `varyg1001/*`. Replace hyphens with underscores, e.g. `GITHUB_TOKEN_MY_ORG` for `my-org` |
+| `GITHUB_POLL_INTERVAL` | Seconds between checks, 15 to 86400, default 300 |
+| `DATABASE_PATH` | SQLite file, default `data/github_hooker_bot.db`. Keep it under `data/` for Docker persistence |
 
-- `chat_id` is the owner's private Telegram user ID. Commands from other accounts, groups and forwarded messages are ignored after setup.
-- `sleep` is the delay in seconds between checks. The default is 300. Valid values range from 15 to 86400.
-- `github_tokens` maps each GitHub user or organization to a token. Keys match the first part of `owner/repo`, ignoring case. Owners without an entry are checked anonymously. Use `{}` to follow public projects anonymously.
+Without a matching or fallback token the bot checks public repositories anonymously. Never paste tokens into Telegram. The bot sends commit subjects, author names, branch names and links to Telegram, including for private projects. Keep the environment file and data directory private.
 
-For private projects, create a [fine-grained personal access token](https://github.com/settings/personal-access-tokens/new) for the corresponding resource owner. Select the repositories you want to monitor and grant **Contents → Read-only**. Organizations may require approval. See [GitHub's token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) and [commit permissions](https://docs.github.com/en/rest/commits/commits).
+### Upgrading from JSON
 
-Never paste tokens into Telegram. The bot sends commit subjects, author names, branch names and links to Telegram, including for private projects. Keep the config and data directory private. Each cache belongs to one Telegram ID. Use a fresh data directory if you change owners.
+Copy the old `bot_token`, `chat_id` and `sleep` values into the corresponding environment variables. Move each `github_tokens` entry to its owner-specific variable. The first startup with a configured Telegram owner automatically imports a matching `cache.json` beside the new database. The old file remains unchanged. Each database belongs to one Telegram ID. To switch accounts, use a separate data directory without the old cache.
 
 ## Commands
 
@@ -72,24 +89,14 @@ Never paste tokens into Telegram. The bot sends commit subjects, author names, b
 
 You can also paste a GitHub repository URL in place of `owner/repo`. Branch names are case-sensitive. Omit the branch to track the repository's default branch. Use the same form when removing a watch. The aliases `/newintegration`, `/listintegrations` and `/delintegration` work too.
 
-## Building from source
-
-Go 1.24 or newer is required. There are no external Go dependencies. Follow the same configuration steps as above and restart the binary after changing the config.
-
-```sh
-go test ./...
-CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" .
-./github_hooker_bot
-```
-
 ## How delivery works
 
 The bot uses [Telegram long polling](https://core.telegram.org/bots/api#getupdates) and the [GitHub commits API](https://docs.github.com/en/rest/commits/commits). Run a single instance per bot token with no Telegram webhook configured. No public endpoint or repository administrator access is required.
 
 - Each watch checks its branch tip and compares changes since the last delivered commit. Multiple pushes between checks produce one summary. A push undone before the next check may be missed.
-- Subscriptions and commit IDs persist in `data/cache.json`. A failed alert is retried on a later check. If Telegram accepts a send but the process stops before saving, a duplicate is possible.
+- Subscriptions and commit IDs persist in SQLite. A failed alert is retried on a later check. If Telegram accepts a send but the process stops before saving, a duplicate is possible.
 - A missing branch or revoked token triggers one warning until access returns. For a renamed repository, remove the old watch and add the new name.
-- Anonymous requests share a [60 requests per hour per IP budget](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). At five-minute intervals, four watches use about 48 checks per hour, plus comparisons and commands. Increase `sleep` or configure tokens for larger sets.
+- Anonymous requests share a [60 requests per hour per IP budget](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). At five-minute intervals, four watches use about 48 checks per hour, plus comparisons and commands. Increase `GITHUB_POLL_INTERVAL` or configure tokens for larger sets.
 
 ## Development
 

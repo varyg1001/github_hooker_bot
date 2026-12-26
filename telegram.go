@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -139,13 +138,21 @@ func (b *Bot) handle(msg Message) error {
 	case "/start", "/help":
 		return b.post(helpText, nil)
 	case "/settings":
-		return b.post(fmt.Sprintf("Checking %d watches every %d seconds. Edit config.json and restart to change the interval.", len(b.cache.Watches), b.config.Sleep), nil)
+		watches, err := b.watches()
+		if err != nil {
+			return err
+		}
+		return b.post(fmt.Sprintf("Checking %d watches every %d seconds. Edit .env and restart to change the interval.", len(watches), b.config.Sleep), nil)
 	case "/list", "/listintegrations":
-		if len(b.cache.Watches) == 0 {
+		watches, err := b.watches()
+		if err != nil {
+			return err
+		}
+		if len(watches) == 0 {
 			return b.post("No watches. Try <code>/watch owner/repo</code>.", nil)
 		}
 		text := ""
-		for _, w := range b.cache.Watches {
+		for _, w := range watches {
 			if len(text) > 2400 {
 				if err := b.post(text, nil); err != nil {
 					return err
@@ -179,20 +186,28 @@ func (b *Bot) handle(msg Message) error {
 		return b.post(usage, nil)
 	}
 
-	index := slices.IndexFunc(b.cache.Watches, func(item Watch) bool { return item.Repo == w.Repo && item.Branch == w.Branch })
-	cache := b.cache
 	if cmd == "/unwatch" {
-		if index < 0 {
-			return b.post("No watch for "+w.label(), nil)
-		}
-		cache.Watches = slices.Delete(slices.Clone(cache.Watches), index, index+1)
-		if err := b.save(cache); err != nil {
+		result, err := b.db.Exec("DELETE FROM watches WHERE repo=? AND branch=?", w.Repo, w.Branch)
+		if err != nil {
 			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n == 0 {
+			return b.post("No watch for "+w.label(), nil)
 		}
 		return b.post("Stopped watching "+w.label(), nil)
 	}
-	if cmd == "/watch" && index >= 0 {
-		return b.post("Already watching "+w.label(), nil)
+	if cmd == "/watch" {
+		var exists bool
+		if err := b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM watches WHERE repo=? AND branch=?)", w.Repo, w.Branch).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return b.post("Already watching "+w.label(), nil)
+		}
 	}
 	head, etag, err := b.latest(w)
 	if err != nil {
@@ -202,8 +217,7 @@ func (b *Bot) handle(msg Message) error {
 		return b.post(w.label()+"\n"+head.line(w.Repo), nil)
 	}
 	w.SHA, w.ETag = head.SHA, etag
-	cache.Watches = append(cache.Watches, w)
-	if err := b.save(cache); err != nil {
+	if _, err := b.db.Exec(insertWatch, w.Repo, w.Branch, w.SHA, w.ETag, false); err != nil {
 		return err
 	}
 	return b.post("Watching "+w.label()+" from\n"+head.line(w.Repo), nil)

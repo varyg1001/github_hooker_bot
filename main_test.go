@@ -49,8 +49,20 @@ func testBot(t *testing.T, github func(*http.Request) *http.Response, telegram f
 		t.Fatal("unexpected host")
 		return nil, nil
 	})}
-	return &Bot{config: MainConfig{BotToken: "123:fake", ChatId: "42", GithubTokens: map[string]string{"private": "keyA", "other": "keyB"}},
-		cache: Cache{ChatId: "42"}, client: client, filename: filepath.Join(t.TempDir(), "cache.json"), username: "mybot", githubRetry: map[string]time.Time{}}
+	filename := filepath.Join(t.TempDir(), "state.db")
+	db, err := openDatabase(filename, "42")
+	checkErr(t, err)
+	b := &Bot{config: MainConfig{DatabasePath: filename, BotToken: "123:fake", ChatId: "42", GithubTokens: map[string]string{"private": "keyA", "other": "keyB"}},
+		db: db, client: client, username: "mybot", githubRetry: map[string]time.Time{}}
+	t.Cleanup(func() { b.db.Close() })
+	return b
+}
+
+func getWatches(t *testing.T, b *Bot) []Watch {
+	t.Helper()
+	watches, err := b.watches()
+	checkErr(t, err)
+	return watches
 }
 
 func command(text string) Message {
@@ -87,13 +99,9 @@ func TestOwnerOnly(t *testing.T) {
 	msg = command("/watch private/repo")
 	msg.Forward = []byte("{}")
 	checkErr(t, b.handle(msg))
-	b.cache.ChatId = "55"
-	if b.poll() == nil {
-		t.Fatal("foreign cache accepted")
-	}
-	checkErr(t, writeCache(b.filename, b.cache))
-	if _, err := loadCache(b.filename, "42"); err == nil {
-		t.Fatal("loaded someone else's watches")
+	if db, err := openDatabase(b.config.DatabasePath, "55"); err == nil {
+		db.Close()
+		t.Fatal("allowed another owner to use existing database")
 	}
 }
 
@@ -160,21 +168,23 @@ func TestWatchDeliveryAndRestart(t *testing.T) {
 		return 200
 	})
 	checkErr(t, b.handle(command("/newintegration@MyBot https://github.com/Private/Test Fix/Case")))
-	if len(b.cache.Watches) != 1 || b.cache.Watches[0].SHA != sha {
-		t.Fatal(b.cache)
+	if len(getWatches(t, b)) != 1 || getWatches(t, b)[0].SHA != sha {
+		t.Fatal(getWatches(t, b))
 	}
 	changed = true
 	checkErr(t, b.poll())
-	cache, err := loadCache(b.filename, "42")
+	checkErr(t, b.db.Close())
+	db, err := openDatabase(b.config.DatabasePath, "42")
 	checkErr(t, err)
-	if cache.Watches[0].SHA != sha || cache.Watches[0].ETag != "v1" {
+	b.db = db
+	if w := getWatches(t, b)[0]; w.SHA != sha || w.ETag != "v1" {
 		t.Fatal("cursor advanced on send failure")
 	}
-	b.cache = cache
+
 	fail = false
 	checkErr(t, b.poll())
 	checkErr(t, b.poll())
-	if len(messages) != 2 || b.cache.Watches[0].SHA != next {
+	if len(messages) != 2 || getWatches(t, b)[0].SHA != next {
 		t.Fatal(messages)
 	}
 	text := messages[1]
@@ -186,10 +196,10 @@ func TestWatchDeliveryAndRestart(t *testing.T) {
 	if strings.Contains(text, "More") || strings.Index(text, "bbbbbbb") > strings.Index(text, "ccccccc") {
 		t.Fatal(text)
 	}
-	raw, err := os.ReadFile(b.filename)
+	raw, err := os.ReadFile(b.config.DatabasePath)
 	checkErr(t, err)
 	if strings.Contains(string(raw), "keyA") || strings.Contains(string(raw), "fake") {
-		t.Fatal("credentials in cache")
+		t.Fatal("credentials in database")
 	}
 }
 
@@ -222,11 +232,17 @@ func TestAccessFailureIsolation(t *testing.T) {
 		return nil
 	}, func(v url.Values) int { messages++; return 200 })
 	for _, repo := range []string{"private/a", "other/b", "public/c"} {
-		b.cache.Watches = append(b.cache.Watches, Watch{Repo: repo, SHA: strings.Repeat("a", 40)})
+		_, err := b.db.Exec(insertWatch, repo, "", strings.Repeat("a", 40), "", false)
+		checkErr(t, err)
 	}
 	checkErr(t, b.poll())
 	checkErr(t, b.poll())
-	if calls != 5 || messages != 1 || !b.cache.Watches[0].AccessError {
+	for _, w := range getWatches(t, b) {
+		if w.AccessError != (w.Repo == "private/a") {
+			t.Fatalf("incorrect access status for %s", w.Repo)
+		}
+	}
+	if calls != 5 || messages != 1 {
 		t.Fatalf("calls=%d warnings=%d", calls, messages)
 	}
 }
@@ -242,18 +258,18 @@ func TestCommands(t *testing.T) {
 		}
 	}
 	checkErr(t, b.handle(command("/latest x/y")))
-	if len(b.cache.Watches) != 0 {
+	if len(getWatches(t, b)) != 0 {
 		t.Fatal("preview added subscription")
 	}
 	checkErr(t, b.handle(command("/watch x/y")))
 	checkErr(t, b.handle(command("/watch X/Y")))
 	checkErr(t, b.handle(command("/listintegrations")))
-	if !strings.Contains(answer, "x/y") || calls != 2 || len(b.cache.Watches) != 1 {
+	if !strings.Contains(answer, "x/y") || calls != 2 || len(getWatches(t, b)) != 1 {
 		t.Fatal(answer)
 	}
 	checkErr(t, b.handle(command("/unwatch x/y")))
-	if len(b.cache.Watches) != 0 {
-		t.Fatal(b.cache)
+	if len(getWatches(t, b)) != 0 {
+		t.Fatal(getWatches(t, b))
 	}
 }
 
@@ -270,16 +286,74 @@ func TestTelegramFailure(t *testing.T) {
 }
 
 func TestConfig(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "config.json")
-	checkErr(t, os.WriteFile(path, []byte(`{"chat_id":"42","bot_token":"123:dummy","github_tokens":{"Test":"token"}}`), 0600))
+	path := filepath.Join(t.TempDir(), ".env")
+	checkErr(t, os.WriteFile(path, []byte(`# config
+TELEGRAM_BOT_TOKEN="123:dummy"
+TELEGRAM_CHAT_ID=42
+GITHUB_POLL_INTERVAL=60
+GITHUB_TOKEN_TEST_ORG=example
+DATABASE_PATH=data/state.db
+`), 0600))
+	t.Setenv("TELEGRAM_BOT_TOKEN", "123:override")
+	t.Setenv("TELEGRAM_CHAT_ID", "42")
+	t.Setenv("GITHUB_POLL_INTERVAL", "30")
+	t.Setenv("DATABASE_PATH", "data/state.db")
 	cfg, err := getMainConfig(path)
 	checkErr(t, err)
-	if cfg.Sleep != 300 || cfg.GithubTokens["test"] != "token" {
-		t.Fatal("unexpected config")
+	if cfg.Sleep != 30 || cfg.BotToken != "123:override" || cfg.GithubTokens["test-org"] != "example" || cfg.DatabasePath != "data/state.db" {
+		t.Fatal("unexpected configuration")
 	}
-	checkErr(t, os.WriteFile(path, []byte(`{"chat_id":"-42","bot_token":"123:dummy"}`), 0600))
-	if _, err := getMainConfig(path); err == nil {
-		t.Fatal("allowed negative group ID")
+	for _, entry := range []string{"TELEGRAM_CHAT_ID=-42", "GITHUB_POLL_INTERVAL=1", "GITHUB_POLL_INTERVAL=abc"} {
+		if _, err := parseConfig(map[string]string{"TELEGRAM_BOT_TOKEN": "123:dummy"}, []string{entry}); err == nil {
+			t.Fatal("accepted invalid configuration")
+		}
+	}
+}
+
+func TestImport(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "state.db")
+	legacy := filepath.Join(dir, "cache.json")
+	sha := strings.Repeat("e", 40)
+	data := fmt.Sprintf(`{"chat_id":"42","watches":[{"repo":"test/repo","branch":"develop","sha":"%s","etag":"v1"}]}`, sha)
+	checkErr(t, os.WriteFile(legacy, []byte(data), 0600))
+	if db, err := openDatabase(path, "51"); err == nil {
+		db.Close()
+		t.Fatal("foreign cache accepted")
+	}
+	db, err := openDatabase(path, "42")
+	checkErr(t, err)
+	b := &Bot{db: db}
+	if watches := getWatches(t, b); len(watches) != 1 || watches[0].SHA != sha || watches[0].ETag != "v1" {
+		t.Fatal("incorrect import")
+	}
+	_, err = db.Exec("DELETE FROM watches")
+	checkErr(t, err)
+	checkErr(t, db.Close())
+	db, err = openDatabase(path, "42")
+	checkErr(t, err)
+	defer db.Close()
+	b.db = db
+	if len(getWatches(t, b)) != 0 {
+		t.Fatal("reimported deleted subscriptions")
+	}
+}
+
+func TestTokenSelection(t *testing.T) {
+	b := testBot(t, func(req *http.Request) *http.Response {
+		expected := "Bearer fallback"
+		if req.URL.Path == "/repos/private/test/commits" {
+			expected = "Bearer keyA"
+		}
+		if req.Header.Get("Authorization") != expected {
+			t.Fatal("token selection incorrect")
+		}
+		return response(200, "["+item("a")+"]")
+	}, nil)
+	b.config.GithubToken = "fallback"
+	for _, repo := range []string{"third/test", "private/test"} {
+		_, _, err := b.latest(Watch{Repo: repo})
+		checkErr(t, err)
 	}
 }
 

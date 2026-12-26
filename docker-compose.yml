@@ -3,8 +3,8 @@ services:
     build: .
     image: github_hooker_bot:latest
     container_name: github_hooker_bot
+    env_file: .env
     volumes:
-      - ./config.json:/app/config.json:ro,Z
       - ./data:/app/data:Z
     user: "${BOT_UID:-1000}:${BOT_GID:-1000}"
     restart: unless-stopped

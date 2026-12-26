@@ -10,7 +10,6 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
-	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -53,6 +52,9 @@ func validBranch(branch string) bool {
 func (b *Bot) github(repo, path, etag string, result any) (string, error) {
 	owner, _, _ := strings.Cut(repo, "/")
 	token := b.config.GithubTokens[owner]
+	if token == "" {
+		token = b.config.GithubToken
+	}
 	if time.Now().Before(b.githubRetry[token]) {
 		return "", errRateLimit
 	}
@@ -222,19 +224,21 @@ func (b *Bot) check(w Watch) (Watch, error) {
 }
 
 func (b *Bot) poll() error {
-	if b.config.ChatId == "" || b.config.ChatId != b.cache.ChatId {
-		return errors.New("invalid Telegram owner")
+	if b.config.ChatId == "" || b.db == nil {
+		return errors.New("missing Telegram owner")
 	}
-	for i, w := range b.cache.Watches {
+	watches, err := b.watches()
+	if err != nil {
+		return err
+	}
+	for _, w := range watches {
 		updated, err := b.check(w)
 		if err != nil {
 			log.Printf("[WARNING] %s: %v", w.Repo, err)
 		}
 		if updated != w {
-			cache := b.cache
-			cache.Watches = slices.Clone(cache.Watches)
-			cache.Watches[i] = updated
-			if err := b.save(cache); err != nil {
+			_, err := b.db.Exec("UPDATE watches SET sha=?,etag=?,access_error=? WHERE repo=? AND branch=?", updated.SHA, updated.ETag, updated.AccessError, w.Repo, w.Branch)
+			if err != nil {
 				return err
 			}
 		}

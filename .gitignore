@@ -3,3 +3,6 @@
 /github_hooker_bot
 /github_hooker_bot.exe
 .env
+*.db
+*.db-wal
+*.db-shm

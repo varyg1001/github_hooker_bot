@@ -33,6 +33,13 @@ func openDatabase(filename, owner string) (*sql.DB, error) {
 	if err := os.MkdirAll(filepath.Dir(filename), 0700); err != nil {
 		return nil, err
 	}
+	// The database names private repositories and chats. SQLite gives its
+	// -wal and -shm files the same permissions as the main file.
+	f, err := os.OpenFile(filename, os.O_RDWR|os.O_CREATE, 0600)
+	if err != nil {
+		return nil, err
+	}
+	f.Close()
 	db, err := sql.Open("sqlite", filename)
 	if err != nil {
 		return nil, err

@@ -110,7 +110,26 @@ func (b *Bot) githubAPI(token, path, etag string, result any) (string, error) {
 	}
 }
 
+type head struct {
+	commit Commit
+	etag   string
+	err    error
+}
+
+// During a poll, watches of one branch in several chats share a single request.
 func (b *Bot) latest(w Watch) (Commit, string, error) {
+	key := w.Repo + "\x00" + w.Branch + "\x00" + w.ETag
+	if h, ok := b.heads[key]; ok {
+		return h.commit, h.etag, h.err
+	}
+	commit, etag, err := b.fetchLatest(w)
+	if b.heads != nil {
+		b.heads[key] = head{commit, etag, err}
+	}
+	return commit, etag, err
+}
+
+func (b *Bot) fetchLatest(w Watch) (Commit, string, error) {
 	params := url.Values{"per_page": {"1"}}
 	if w.Branch != "" {
 		params.Set("sha", w.Branch)
@@ -145,12 +164,27 @@ func short(text string, limit int) string {
 	return html.EscapeString(text)
 }
 
+type defaultBranch struct {
+	name    string
+	expires time.Time
+}
+
+// Default branches rarely change, so labels reuse the name for a few minutes.
 func (b *Bot) displayWatch(w Watch) Watch {
-	if w.Branch == "" {
-		var info repository
-		if _, err := b.github(w.Repo, "", "", &info); err == nil && validBranch(info.DefaultBranch) {
-			w.Branch = info.DefaultBranch
+	if w.Branch != "" {
+		return w
+	}
+	if cached, ok := b.defaults[w.Repo]; ok && time.Now().Before(cached.expires) {
+		w.Branch = cached.name
+		return w
+	}
+	var info repository
+	if _, err := b.github(w.Repo, "", "", &info); err == nil && info.DefaultBranch != "" && validBranch(info.DefaultBranch) {
+		if b.defaults == nil {
+			b.defaults = make(map[string]defaultBranch)
 		}
+		b.defaults[w.Repo] = defaultBranch{info.DefaultBranch, time.Now().Add(10 * time.Minute)}
+		w.Branch = info.DefaultBranch
 	}
 	return w
 }
@@ -266,6 +300,8 @@ func (b *Bot) poll() error {
 	if err != nil {
 		return err
 	}
+	b.heads = make(map[string]head)
+	defer func() { b.heads = nil }()
 	for _, w := range watches {
 		if w.Paused {
 			continue

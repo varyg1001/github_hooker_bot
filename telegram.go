@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"net/url"
 	"strconv"
 	"strings"
@@ -253,7 +254,7 @@ func (b *Bot) handle(msg Message) error {
 	}
 	head, etag, err := b.latest(w)
 	if err != nil {
-		return reply("Could not read " + w.label() + " (" + err.Error() + ").")
+		return reply("Could not read " + w.label() + " (" + html.EscapeString(err.Error()) + ").")
 	}
 	if cmd == "/latest" {
 		return reply(b.displayWatch(w).label() + "\n\n" + head.line(w.Repo))

@@ -18,6 +18,8 @@ type Bot struct {
 	username      string
 	discovered    map[string][]string
 	githubRetry   map[string]time.Time
+	heads         map[string]head
+	defaults      map[string]defaultBranch
 	telegramRetry time.Time
 }
 

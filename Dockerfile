@@ -1,7 +1,7 @@
 FROM golang:1.26-alpine AS builder
 WORKDIR /app
 COPY . ./
-RUN go mod tidy && CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bin/github_hooker_bot . && mkdir data
+RUN go mod download && CGO_ENABLED=0 go test ./... && CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /bin/github_hooker_bot . && mkdir data
 
 FROM scratch
 WORKDIR /app

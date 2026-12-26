@@ -416,3 +416,38 @@ func TestUpdates(t *testing.T) {
 		t.Fatal(updates)
 	}
 }
+
+func TestSharedBranchAndDefaultCache(t *testing.T) {
+	commits, metadata := 0, 0
+	b := testBotAnyChat(t, func(r *http.Request) *http.Response {
+		switch r.URL.Path {
+		case "/repos/x/y/commits":
+			commits++
+			return response(200, "["+item("c")+"]")
+		case "/repos/x/y/compare/" + strings.Repeat("a", 40) + "..." + strings.Repeat("c", 40):
+			return response(200, `{"status":"ahead","total_commits":1,"commits":[`+item("c")+"]}")
+		case "/repos/x/y":
+			metadata++
+			return response(200, `{"default_branch":"trunk"}`)
+		}
+		t.Fatal(r.URL)
+		return nil
+	}, func(url.Values) int { return 200 })
+	for _, chat := range []string{"42", "-100", "-200"} {
+		_, err := b.db.Exec(insertWatch, chat, 0, "x/y", "", strings.Repeat("a", 40), "", false)
+		checkErr(t, err)
+	}
+	checkErr(t, b.poll())
+	if commits != 1 || metadata != 1 || b.heads != nil {
+		t.Fatalf("commits=%d metadata=%d", commits, metadata)
+	}
+	checkErr(t, b.poll())
+	if commits != 2 {
+		t.Fatal("poll reused a previous result")
+	}
+	info, err := os.Stat(b.config.DatabasePath)
+	checkErr(t, err)
+	if info.Mode().Perm() != 0600 {
+		t.Fatal(info.Mode())
+	}
+}

@@ -53,11 +53,7 @@ func (b *Bot) github(repo, path, etag string, result any) (string, error) {
 	owner, _, _ := strings.Cut(repo, "/")
 	token := b.config.GithubTokens[owner]
 	if token == "" {
-		var err error
-		token, err = b.defaultToken()
-		if err != nil {
-			return "", err
-		}
+		token = b.config.GithubToken
 	}
 	if time.Now().Before(b.githubRetry[token]) {
 		return "", errRateLimit
@@ -109,15 +105,7 @@ func (b *Bot) github(repo, path, etag string, result any) (string, error) {
 		}
 		b.githubRetry[token] = retry
 		return "", errRateLimit
-	case http.StatusUnauthorized:
-		if b.login != nil && token == b.login.AccessToken {
-			if err := b.expireLogin(); err != nil {
-				return "", err
-			}
-			return "", errReconnect
-		}
-		return "", errAccess
-	case http.StatusConflict, http.StatusUnprocessableEntity:
+	case http.StatusUnauthorized, http.StatusConflict, http.StatusUnprocessableEntity:
 		return "", errAccess
 	default:
 		return "", fmt.Errorf("GitHub HTTP %d", resp.StatusCode)

@@ -46,36 +46,16 @@ go run .
 
 Stop the process with Ctrl+C and run `go run .` again after editing `.env`. To produce a standalone binary, run `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" .`.
 
-## Sign in with GitHub
-
-Send `/start` privately to your bot. During setup it only returns the sender's numeric ID. Set `TELEGRAM_CHAT_ID` in `.env` to your own ID. No one can claim ownership through Telegram.
-
-### One-time GitHub App setup
-
-1. [Register a GitHub App](https://github.com/settings/apps/new?contents=read&webhook_active=false&public=false). Choose a unique name and a homepage URL, such as your GitHub profile. Enable **Device Flow**, leave the callback URL blank and disable **Webhook**. Keep expiring user tokens enabled.
-2. Under **Repository permissions**, grant **Contents → Read-only**. Keep the installation restricted to your account for personal repositories.
-3. Create the app, then open **Install App** in its settings and install it on the repositories to monitor. For an organization, the app must be available to and installed on that organization. Approval may be required.
-4. Copy the **Client ID** from the app's General settings into `GITHUB_CLIENT_ID` in `.env`. Leave `GITHUB_TOKEN` empty. No client secret, private key or public callback server is needed. Restart the bot.
-
-### Connect from Telegram
-
-Send `/connect`, tap **Sign in on GitHub**, and enter the short code on [github.com/login/device](https://github.com/login/device). Check the app name before approving. The bot confirms the connection automatically. Send `/cancel` to stop waiting or `/connect` again if the code expires. Sign-in itself does not subscribe you to any repositories.
-
-The bot uses [GitHub device flow](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-user-access-token-for-a-github-app#using-the-device-flow-to-generate-a-user-access-token) and can access private repositories available to both your account and the app installation. It saves one encrypted session in SQLite, using the Telegram bot token to derive the key, and [refreshes it](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/refreshing-user-access-tokens) on demand. After changing the bot token or GitHub client ID, use `/connect` again.
-
-Use `/disconnect` to forget the local session while keeping watches and manually configured tokens. To revoke the authorization on GitHub too, go to [Authorized GitHub Apps](https://github.com/settings/apps/authorizations).
-
-### Optional manual tokens
-
-You can skip the GitHub App and use a [fine-grained token](https://github.com/settings/personal-access-tokens/new) granting **Contents → Read-only** to selected repositories. Store it in `GITHUB_TOKEN` or the matching owner variable. See [GitHub's token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens).
-
 ## Test a private repository
 
-1. Choose a private repository with at least one commit. Confirm it is included in the app installation or token permissions.
-2. For a short test, set `GITHUB_POLL_INTERVAL=30` and restart the bot.
-3. Send `/latest owner/repo`, then `/watch owner/repo` with your actual repository name. Both should show the current commit. Check `/list` for one subscription.
-4. Push a small change to the default branch. Expect one alert with a linked commit and comparison button after the next check. Restart the bot. The watch should remain in `/list` without replaying the alert.
-5. Send `/unwatch owner/repo` to clean up. Set the interval back to 300 and restart for normal use.
+Each self-hosted instance reads its own tokens from the environment. A single fine-grained token can cover several repositories under the same owner. For another organization, create a separate token and set its owner-specific variable, e.g. `GITHUB_TOKEN_MY_ORG` for `my-org`.
+
+1. Send `/start` privately to your bot. During setup it only returns the sender's numeric ID. No one can claim ownership through Telegram. Save your own ID as `TELEGRAM_CHAT_ID`.
+2. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new?name=github_hooker_bot&contents=read) for the repository owner. Choose **Only select repositories** and include a private test repository that has at least one commit. Grant **Contents → Read-only**. Organizations may require approval. See [GitHub's token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) and [commit permissions](https://docs.github.com/en/rest/commits/commits).
+3. Put the token in `GITHUB_TOKEN` or the matching owner variable. Set `GITHUB_POLL_INTERVAL=30` for a short test and restart the bot.
+4. Send `/latest owner/repo`, then `/watch owner/repo` with your actual repository name. Both should show the current commit. Check `/list` for one subscription.
+5. Push a small change to the default branch. Expect one alert with a linked commit and comparison button after the next check. Restart the bot. The watch should remain in `/list` without replaying the alert.
+6. Send `/unwatch owner/repo` to clean up. Set the interval back to 300 and restart for normal use.
 
 For a separate test branch, create the branch first, then include its name in both commands, for example `/watch owner/repo bot-test` and `/unwatch owner/repo bot-test`.
 
@@ -87,13 +67,12 @@ The binary reads simple `KEY=value` lines from `.env`. Process environment varia
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Required BotFather token |
 | `TELEGRAM_CHAT_ID` | Owner's positive Telegram user ID. Leave blank for setup only |
-| `GITHUB_CLIENT_ID` | GitHub App client ID for `/connect` |
-| `GITHUB_TOKEN` | Optional fallback when there is no owner-specific token or connected account |
+| `GITHUB_TOKEN` | Optional fallback token for all GitHub API requests without a matching owner token |
 | `GITHUB_TOKEN_VARYG1001` | Example override for `varyg1001/*`. Replace hyphens with underscores, e.g. `GITHUB_TOKEN_MY_ORG` for `my-org` |
 | `GITHUB_POLL_INTERVAL` | Seconds between checks, 15 to 86400, default 300 |
 | `DATABASE_PATH` | SQLite file, default `data/github_hooker_bot.db`. Keep it under `data/` for Docker persistence |
 
-The bot first checks for a matching owner token, then a connected GitHub session, then the fallback token. Without credentials it checks public repositories anonymously. Never paste tokens into Telegram. The bot sends commit subjects, author names, branch names and links to Telegram, including for private projects. Keep the environment file and data directory private.
+Without a matching or fallback token the bot checks public repositories anonymously. Never paste tokens into Telegram. The bot sends commit subjects, author names, branch names and links to Telegram, including for private projects. Keep the environment file and data directory private.
 
 ### Upgrading from JSON
 
@@ -103,9 +82,6 @@ Copy the old `bot_token`, `chat_id` and `sleep` values into the corresponding en
 
 | Command | What it does |
 | --- | --- |
-| `/connect` | Sign in with GitHub |
-| `/cancel` | Stop a pending sign-in |
-| `/disconnect` | Remove the local login |
 | `/watch owner/repo [branch]` | Start following a branch from its current commit |
 | `/latest owner/repo [branch]` | Preview the latest commit without subscribing |
 | `/list` | Show subscriptions and access warnings |

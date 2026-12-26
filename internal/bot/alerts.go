@@ -24,6 +24,16 @@ func (b *Bot) poll() error {
 		return err
 	}
 	defer b.gh.ShareLatest()()
+	type key struct {
+		dest         telegram.Destination
+		repo, branch string
+	}
+	existing := make(map[key]bool, len(watches))
+	for _, w := range watches {
+		existing[key{w.Destination, w.Repo, w.Branch}] = true
+	}
+	// Groups upgraded to supergroups during this poll, old chat → new chat.
+	migrated := make(map[string]string)
 	for _, w := range watches {
 		if b.ctx.Err() != nil {
 			break
@@ -31,7 +41,21 @@ func (b *Bot) poll() error {
 		if w.Paused {
 			continue
 		}
+		if to, ok := migrated[w.Destination.ChatID]; ok {
+			w.Destination.ChatID = to
+			if existing[key{w.Destination, w.Repo, w.Branch}] {
+				continue // the new chat's own watch survived the migration
+			}
+		}
 		updated, err := b.check(w)
+		if to, ok := b.migrate(w, err); ok {
+			migrated[w.Destination.ChatID] = to
+			w.Destination.ChatID = to
+			if existing[key{w.Destination, w.Repo, w.Branch}] {
+				continue
+			}
+			updated, err = b.check(w)
+		}
 		if err != nil {
 			log.Printf("[WARNING] %s: %v", w.Repo, err)
 		}
@@ -64,12 +88,7 @@ func (b *Bot) check(w store.Watch) (store.Watch, error) {
 		return w, err
 	}
 	if head.SHA != "" && head.SHA != w.SHA {
-		err := b.notify(w, head)
-		if moved, ok := b.followMigration(w, err); ok {
-			w = moved
-			err = b.notify(w, head)
-		}
-		if err != nil {
+		if err := b.notify(w, head); err != nil {
 			if telegram.IsPermanent(err) {
 				w.Paused = true
 				b.reportPaused(w, err)
@@ -145,16 +164,17 @@ func (b *Bot) notify(w store.Watch, head github.Commit) error {
 	}})
 }
 
-// followMigration moves a group's watches when Telegram upgrades it to a supergroup.
-func (b *Bot) followMigration(w store.Watch, err error) (store.Watch, bool) {
+// migrate moves a group's watches when Telegram reports that it was upgraded
+// to a supergroup, and returns the new chat ID.
+func (b *Bot) migrate(w store.Watch, err error) (string, bool) {
 	var te *telegram.Error
 	if !errors.As(err, &te) || te.MigrateTo >= 0 || w.Destination.ChatID == b.config.OwnerID {
-		return w, false
+		return "", false
 	}
 	oldChat, newChat := w.Destination.ChatID, strconv.FormatInt(te.MigrateTo, 10)
 	if err := b.store.MigrateChat(oldChat, newChat); err != nil {
 		log.Printf("[WARNING] %s: failed to migrate chat %s to %s: %v", w.Repo, oldChat, newChat, err)
-		return w, false
+		return "", false
 	}
 	if b.config.DefaultChat.ChatID == oldChat {
 		notice := fmt.Sprintf("Chat <code>%s</code> upgraded to supergroup <code>%s</code>. Update TELEGRAM_CHAT_ID in .env and restart.", oldChat, newChat)
@@ -162,8 +182,7 @@ func (b *Bot) followMigration(w store.Watch, err error) (store.Watch, bool) {
 			log.Printf("[WARNING] %s: failed to notify owner about migrated chat: %v", w.Repo, err)
 		}
 	}
-	w.Destination.ChatID = newChat
-	return w, true
+	return newChat, true
 }
 
 func (b *Bot) reportPaused(w store.Watch, err error) {

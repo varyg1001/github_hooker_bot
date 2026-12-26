@@ -165,7 +165,7 @@ func TestPermanentDestinationErrorPausesWatch(t *testing.T) {
 
 func TestSupergroupMigration(t *testing.T) {
 	var ownerNotice string
-	delivered := false
+	notices, delivered := 0, 0
 	b := testBotAnyChat(t, nil, nil)
 	b.config.DefaultChat = telegram.Destination{ChatID: "-555"}
 	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
@@ -180,9 +180,10 @@ func TestSupergroupMigration(t *testing.T) {
 		case "-555":
 			return response(400, `{"ok":false,"description":"Bad Request: group chat was upgraded to a supergroup chat","parameters":{"migrate_to_chat_id":-100999}}`), nil
 		case "-100999":
-			delivered = true
+			delivered++
 			return response(200, `{"ok":true,"result":{"message_id":2}}`), nil
 		case "42":
+			notices++
 			ownerNotice = req.PostForm.Get("text")
 			return response(200, `{"ok":true,"result":{"message_id":1}}`), nil
 		}
@@ -199,8 +200,9 @@ func TestSupergroupMigration(t *testing.T) {
 	checkErr(t, err)
 
 	checkErr(t, b.poll())
-	if !delivered {
-		t.Fatal("alert was not retried on migrated supergroup")
+	// One alert each for private/repo and the new chat's own private/dup.
+	if delivered != 2 || notices != 1 {
+		t.Fatalf("delivered=%d notices=%d, want 2 alerts and 1 notice", delivered, notices)
 	}
 	if !strings.Contains(ownerNotice, "-100999") || !strings.Contains(ownerNotice, "TELEGRAM_CHAT_ID") {
 		t.Fatalf("unexpected owner notice: %q", ownerNotice)

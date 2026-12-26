@@ -1,4 +1,4 @@
-package main
+package bot
 
 import (
 	"database/sql"
@@ -161,5 +161,116 @@ func TestPrivateDatabaseUpgrade(t *testing.T) {
 	watches := getWatches(t, b)
 	if len(watches) != 1 || watches[0].Destination != (Destination{ChatID: "42"}) || watches[0].ETag != "tag" || !watches[0].AccessError {
 		t.Fatal("old private watch changed")
+	}
+}
+
+func TestPermanentDestinationErrorPausesWatch(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"forbidden", 403, `{"ok":false,"description":"Forbidden: bot was kicked from the supergroup chat"}`},
+		{"thread deleted", 400, `{"ok":false,"description":"Bad Request: message thread not found"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ownerNotice string
+			githubCalls := 0
+			b := testBotAnyChat(t, nil, nil)
+			b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+				if req.URL.Host == "api.github.com" {
+					githubCalls++
+					if strings.Contains(req.URL.Path, "/compare/") {
+						return response(200, `{"status":"ahead","total_commits":1,"commits":[`+item("b")+"]}"), nil
+					}
+					return response(200, "["+item("b")+"]"), nil
+				}
+				checkErr(t, req.ParseForm())
+				if req.PostForm.Get("chat_id") == "42" {
+					ownerNotice = req.PostForm.Get("text")
+					return response(200, `{"ok":true,"result":{"message_id":1}}`), nil
+				}
+				return response(tc.status, tc.body), nil
+			})
+			_, err := b.db.Exec(insertWatch, "-100", 17, "private/repo", "main", strings.Repeat("a", 40), "", false)
+			checkErr(t, err)
+			checkErr(t, b.poll())
+			w := getWatches(t, b)[0]
+			if !w.Paused {
+				t.Fatal("expected watch to be paused on permanent destination error")
+			}
+			if !strings.Contains(ownerNotice, "Paused alerts") || !strings.Contains(ownerNotice, "-100") || !strings.Contains(ownerNotice, "17") {
+				t.Fatalf("unexpected owner notice: %q", ownerNotice)
+			}
+			before := githubCalls
+			checkErr(t, b.poll())
+			if githubCalls != before {
+				t.Fatal("paused watch was polled again")
+			}
+		})
+	}
+}
+
+func TestSupergroupMigration(t *testing.T) {
+	var ownerNotice string
+	delivered := false
+	b := testBotAnyChat(t, nil, nil)
+	b.config.DefaultChat = Destination{ChatID: "-555"}
+	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "api.github.com" {
+			if strings.Contains(req.URL.Path, "/compare/") {
+				return response(200, `{"status":"ahead","total_commits":1,"commits":[`+item("b")+"]}"), nil
+			}
+			return response(200, "["+item("b")+"]"), nil
+		}
+		checkErr(t, req.ParseForm())
+		switch req.PostForm.Get("chat_id") {
+		case "-555":
+			return response(400, `{"ok":false,"description":"Bad Request: group chat was upgraded to a supergroup chat","parameters":{"migrate_to_chat_id":-100999}}`), nil
+		case "-100999":
+			delivered = true
+			return response(200, `{"ok":true,"result":{"message_id":2}}`), nil
+		case "42":
+			ownerNotice = req.PostForm.Get("text")
+			return response(200, `{"ok":true,"result":{"message_id":1}}`), nil
+		}
+		t.Fatalf("unexpected chat_id %s", req.PostForm.Get("chat_id"))
+		return nil, nil
+	})
+	_, err := b.db.Exec(insertWatch, "-555", 0, "private/repo", "main", strings.Repeat("a", 40), "", false)
+	checkErr(t, err)
+	_, err = b.db.Exec(insertWatch, "-555", 0, "private/dup", "main", strings.Repeat("a", 40), "", false)
+	checkErr(t, err)
+	_, err = b.db.Exec(insertWatch, "-100999", 0, "private/dup", "main", strings.Repeat("a", 40), "", false)
+	checkErr(t, err)
+	_, err = b.db.Exec("INSERT INTO menu_settings(chat_id,group_mode) VALUES('-555',1)")
+	checkErr(t, err)
+
+	checkErr(t, b.poll())
+	if !delivered {
+		t.Fatal("alert was not retried on migrated supergroup")
+	}
+	if !strings.Contains(ownerNotice, "-100999") || !strings.Contains(ownerNotice, "TELEGRAM_CHAT_ID") {
+		t.Fatalf("unexpected owner notice: %q", ownerNotice)
+	}
+	oldWatches, err := b.watches(&Destination{ChatID: "-555"})
+	checkErr(t, err)
+	if len(oldWatches) != 0 {
+		t.Fatalf("old chat still has watches: %v", oldWatches)
+	}
+	newWatches, err := b.watches(&Destination{ChatID: "-100999"})
+	checkErr(t, err)
+	if len(newWatches) != 2 {
+		t.Fatalf("unexpected migrated watches: %v", newWatches)
+	}
+	for _, w := range newWatches {
+		if w.Repo == "private/repo" && (w.Paused || w.SHA != strings.Repeat("b", 40)) {
+			t.Fatalf("migrated watch not updated: %+v", w)
+		}
+	}
+	group, err := b.groupMenu("-100999")
+	checkErr(t, err)
+	if !group {
+		t.Fatal("menu_settings did not migrate to supergroup")
 	}
 }

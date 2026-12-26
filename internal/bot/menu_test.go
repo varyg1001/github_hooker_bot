@@ -1,4 +1,4 @@
-package main
+package bot
 
 import (
 	"database/sql"
@@ -300,5 +300,139 @@ func TestUpgradeExistingGroups(t *testing.T) {
 	checkErr(t, err)
 	if group || len(watches) != 1 || watches[0].Destination != (Destination{ChatID: "-901", TopicID: 17}) || watches[0].Paused || watches[0].ETag != "tag" {
 		t.Fatal(watches)
+	}
+}
+
+func TestDiscoveryPartialFailureAndPageCap(t *testing.T) {
+	failA := false
+	b := testBot(t, func(r *http.Request) *http.Response {
+		switch r.Header.Get("Authorization") {
+		case "Bearer keyA":
+			if failA {
+				return response(401, "")
+			}
+			return response(200, `[{"full_name":"a/one"}]`)
+		case "Bearer keyB":
+			if failA {
+				return response(200, `[{"full_name":"b/three"}]`)
+			}
+			return response(200, `[{"full_name":"b/two"}]`)
+		}
+		t.Fatal(r.URL)
+		return nil
+	}, nil)
+	b.config.GithubTokens = map[string]string{"GITHUB_TOKEN_A": "keyA", "GITHUB_TOKEN_B": "keyB"}
+	_, warning := b.repositories("")
+	if warning != "" {
+		t.Fatal(warning)
+	}
+	failA = true
+	_, warning = b.repositories("")
+	if warning == "" {
+		t.Fatal("expected warning on partial discovery failure")
+	}
+	if len(b.discovered["a/one"]) != 1 || b.discovered["a/one"][0] != "GITHUB_TOKEN_A" {
+		t.Fatalf("lost prior mapping for failing token: %v", b.discovered)
+	}
+	if len(b.discovered["b/two"]) != 0 {
+		t.Fatalf("stale mapping not cleared for succeeding token: %v", b.discovered)
+	}
+	if len(b.discovered["b/three"]) != 1 || b.discovered["b/three"][0] != "GITHUB_TOKEN_B" {
+		t.Fatalf("missing new mapping: %v", b.discovered)
+	}
+
+	pages := 0
+	items, truncated, err := collectPages[repository](func(query string, result any) (string, error) {
+		pages++
+		slice := result.(*[]repository)
+		for i := range 100 {
+			*slice = append(*slice, repository{FullName: fmt.Sprintf("a/r%d-%d", pages, i)})
+		}
+		return "", nil
+	})
+	checkErr(t, err)
+	if !truncated || pages != maxDiscoveryPages || len(items) != maxDiscoveryPages*100 {
+		t.Fatalf("pages=%d truncated=%v len=%d", pages, truncated, len(items))
+	}
+}
+
+func TestPickerBackPreservesFilterWithoutRefetch(t *testing.T) {
+	e := newMenuTest(t)
+	e.b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Host == "api.github.com" {
+			switch req.URL.Path {
+			case "/user/repos":
+				e.calls++
+				return response(200, `[{"full_name":"private/test"},{"full_name":"other/hidden"}]`), nil
+			case "/repos/other/hidden/branches":
+				return response(200, `[{"name":"main"}]`), nil
+			}
+			t.Fatal(req.URL.Path)
+		}
+		checkErr(t, req.ParseForm())
+		v := req.PostForm
+		switch req.URL.Path {
+		case "/bot123:fake/answerCallbackQuery":
+			e.ack = v.Get("text")
+			return response(200, `{"ok":true,"result":true}`), nil
+		case "/bot123:fake/sendMessage":
+			e.messageID++
+			e.posts = append(e.posts, v)
+		case "/bot123:fake/editMessageText":
+		default:
+			t.Fatal(req.URL.Path)
+		}
+		id := v.Get("message_id")
+		if id == "" {
+			id = strconv.FormatInt(e.messageID, 10)
+			v.Set("message_id", id)
+		}
+		if v.Get("reply_markup") != "" {
+			e.screen = v
+		}
+		return response(200, `{"ok":true,"result":{"message_id":`+id+`}}`), nil
+	})
+	checkErr(t, e.b.handle(command("/list hidden")))
+	callsAfterSearch := e.calls
+	e.click("other/hidden")
+	e.click("Back")
+	if e.calls != callsAfterSearch {
+		t.Fatalf("Back refetched /user/repos: before=%d after=%d", callsAfterSearch, e.calls)
+	}
+	if strings.Contains(e.screen.Get("reply_markup"), "private/test") {
+		t.Fatal("Back lost active search filter")
+	}
+	e.key("other/hidden")
+}
+
+func TestMenuEdgeCases(t *testing.T) {
+	e := newMenuTest(t)
+	sha := strings.Repeat("a", 40)
+	_, err := e.b.db.Exec(insertWatch, "42", 0, "private/test", "main", sha, "", false)
+	checkErr(t, err)
+	_, err = e.b.db.Exec(insertWatch, "42", 0, "private/test", "dev/next", sha, "", false)
+	checkErr(t, err)
+
+	m := &menu{bot: e.b, view: Destination{ChatID: "42"}, dest: Destination{ChatID: "42"}}
+	checkErr(t, m.failure(fmt.Errorf("<boom>")))
+	if !strings.Contains(e.screen.Get("text"), "&lt;boom&gt;") {
+		t.Fatalf("failure did not escape HTML: %s", e.screen.Get("text"))
+	}
+
+	// Duplicate branch conflict on Change branch.
+	checkErr(t, m.subscribe(Watch{Destination: m.dest, Repo: "private/test", Branch: "dev/next"}, &Watch{Destination: m.dest, Repo: "private/test", Branch: "main"}))
+	if !strings.Contains(e.screen.Get("text"), "already watched") {
+		t.Fatalf("expected conflict failure, got: %s", e.screen.Get("text"))
+	}
+
+	// Stale subscription in manage and pause.
+	missing := Watch{Destination: m.dest, Repo: "private/test", Branch: "gone"}
+	checkErr(t, m.manage(missing))
+	if !strings.Contains(e.screen.Get("text"), "changed") {
+		t.Fatalf("expected stale notice from manage, got: %s", e.screen.Get("text"))
+	}
+	checkErr(t, m.pause(missing))
+	if !strings.Contains(e.screen.Get("text"), "changed") {
+		t.Fatalf("expected stale notice from pause, got: %s", e.screen.Get("text"))
 	}
 }

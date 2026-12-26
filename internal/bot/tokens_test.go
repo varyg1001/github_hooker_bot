@@ -1,4 +1,4 @@
-package main
+package bot
 
 import (
 	"fmt"
@@ -176,5 +176,37 @@ func TestTokenRetryBoundaries(t *testing.T) {
 				t.Fatalf("calls=%d, error=%v", calls, err)
 			}
 		})
+	}
+}
+
+func TestAnonymousRateLimitFallback(t *testing.T) {
+	var attempts []string
+	b := testBot(t, func(r *http.Request) *http.Response {
+		auth := r.Header.Get("Authorization")
+		attempts = append(attempts, auth)
+		if auth == "" {
+			resp := response(403, "")
+			resp.Header.Set("X-RateLimit-Remaining", "0")
+			return resp
+		}
+		return response(200, "["+item("a")+"]")
+	}, nil)
+	b.config.GithubTokens = map[string]string{"GITHUB_TOKEN_1": "token1"}
+
+	_, _, err := b.latest(Watch{Repo: "third/repo"})
+	checkErr(t, err)
+	if !slices.Equal(attempts, []string{"", "Bearer token1"}) {
+		t.Fatalf("unexpected attempts: %v", attempts)
+	}
+	if savedTokenName(t, b, "third/repo") != "GITHUB_TOKEN_1" {
+		t.Fatal("did not save fallback token")
+	}
+
+	// While anonymous is cached as rate-limited, an unsaved repo should skip it and use the token.
+	attempts = nil
+	_, _, err = b.latest(Watch{Repo: "fourth/repo"})
+	checkErr(t, err)
+	if !slices.Equal(attempts, []string{"Bearer token1"}) {
+		t.Fatalf("expected anonymous rate limit to be skipped, got %v", attempts)
 	}
 }

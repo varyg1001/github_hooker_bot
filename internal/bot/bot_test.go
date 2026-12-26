@@ -1,6 +1,7 @@
-package main
+package bot
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -9,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -139,8 +141,8 @@ func TestWatchDeliveryAndRestart(t *testing.T) {
 	fail := true
 	var messages []string
 	b := testBot(t, func(r *http.Request) *http.Response {
-		if r.Header.Get("Authorization") != "Bearer keyA" {
-			t.Fatal("wrong token")
+		if r.Header.Get("Authorization") != "Bearer keyA" || r.Header.Get("X-GitHub-Api-Version") != "2026-03-10" {
+			t.Fatal("wrong token or GitHub API version")
 		}
 		if r.URL.Path == "/repos/private/test/compare/"+sha+"..."+next {
 			return response(200, `{"status":"ahead","total_commits":2,"commits":[`+item("b")+","+item("c")+"]}")
@@ -319,7 +321,7 @@ DATABASE_PATH=data/state.db
 	t.Setenv("TELEGRAM_TOPIC_ID", "")
 	t.Setenv("GITHUB_POLL_INTERVAL", "30")
 	t.Setenv("DATABASE_PATH", "data/state.db")
-	cfg, err := getMainConfig(path)
+	cfg, err := LoadConfig(path)
 	checkErr(t, err)
 	if cfg.Sleep != 30 || cfg.BotToken != "123:override" || cfg.GithubTokens["GITHUB_TOKEN_TEST_ORG"] != "example" || cfg.DatabasePath != "data/state.db" {
 		t.Fatal("unexpected configuration")
@@ -328,35 +330,6 @@ DATABASE_PATH=data/state.db
 		if _, err := parseConfig(map[string]string{"TELEGRAM_BOT_TOKEN": "123:dummy"}, []string{entry}); err == nil {
 			t.Fatal("accepted invalid configuration")
 		}
-	}
-}
-
-func TestImport(t *testing.T) {
-	dir := t.TempDir()
-	path := filepath.Join(dir, "state.db")
-	legacy := filepath.Join(dir, "cache.json")
-	sha := strings.Repeat("e", 40)
-	data := fmt.Sprintf(`{"chat_id":"42","watches":[{"repo":"test/repo","branch":"develop","sha":"%s","etag":"v1"}]}`, sha)
-	checkErr(t, os.WriteFile(legacy, []byte(data), 0600))
-	if db, err := openDatabase(path, "51"); err == nil {
-		db.Close()
-		t.Fatal("foreign cache accepted")
-	}
-	db, err := openDatabase(path, "42")
-	checkErr(t, err)
-	b := &Bot{db: db}
-	if watches := getWatches(t, b); len(watches) != 1 || watches[0].SHA != sha || watches[0].ETag != "v1" {
-		t.Fatal("incorrect import")
-	}
-	_, err = db.Exec("DELETE FROM watches")
-	checkErr(t, err)
-	checkErr(t, db.Close())
-	db, err = openDatabase(path, "42")
-	checkErr(t, err)
-	defer db.Close()
-	b.db = db
-	if len(getWatches(t, b)) != 0 {
-		t.Fatal("reimported deleted subscriptions")
 	}
 }
 
@@ -385,20 +358,320 @@ func TestHistoryChanges(t *testing.T) {
 		body     string
 		expected string
 		links    int
+		markup   string
 	}{
-		{"unavailable", 404, "", "History unavailable", 1},
-		{"rollback", 200, `{"status":"behind","total_commits":0,"commits":[]}`, "moved back", 1},
-		{"rewrite", 200, `{"status":"diverged","total_commits":1,"commits":[` + item("b") + "]}", "history changed", 1},
-		{"large batch", 200, `{"status":"ahead","total_commits":400,"commits":[` + strings.Repeat(item("b")+",", 249) + item("c") + "]}", "395 earlier", 5},
+		{"unavailable", 404, "", "History unavailable", 1, ""},
+		{"uncomparable 422", 422, "", "History unavailable", 1, ""},
+		{"unexpected status", 200, `{"status":"identical","total_commits":0,"commits":[]}`, "History unavailable", 1, ""},
+		{"rollback", 200, `{"status":"behind","total_commits":0,"commits":[]}`, "moved back", 1, "/commit/" + strings.Repeat("c", 40)},
+		{"rewrite", 200, `{"status":"diverged","total_commits":1,"commits":[` + item("b") + "]}", "history changed", 1, "/commit/" + strings.Repeat("c", 40)},
+		{"large batch", 200, `{"status":"ahead","total_commits":400,"commits":[` + strings.Repeat(item("b")+",", 249) + item("c") + "]}", "395 earlier", 5, "compare/"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			var text string
-			b := testBot(t, func(r *http.Request) *http.Response { return response(tc.code, tc.body) }, func(v url.Values) int { text = v.Get("text"); return 200 })
+			var text, markup string
+			b := testBot(t, func(r *http.Request) *http.Response { return response(tc.code, tc.body) }, func(v url.Values) int {
+				text = v.Get("text")
+				markup = v.Get("reply_markup")
+				return 200
+			})
 			checkErr(t, b.notify(Watch{Destination: Destination{ChatID: "42"}, Repo: "test/repo", Branch: "<branch>", SHA: strings.Repeat("a", 40)}, Commit{SHA: strings.Repeat("c", 40)}))
 			if !strings.Contains(text, tc.expected) || strings.Count(text, "/commit/") != tc.links || !strings.Contains(text, "&lt;branch&gt;") {
 				t.Fatal(text)
 			}
+			if tc.markup != "" && !strings.Contains(markup, tc.markup) {
+				t.Fatalf("expected %q in %s", tc.markup, markup)
+			}
 		})
+	}
+}
+
+func TestCompareLargeBatchFetchesLatest(t *testing.T) {
+	headSHA := strings.Repeat("f", 40)
+	head := Commit{SHA: headSHA}
+	head.Commit.Message = "Latest head commit"
+	head.Commit.Author.Name = "Alice"
+
+	t.Run("fetches latest 5", func(t *testing.T) {
+		var text string
+		fetchedLatest := false
+		b := testBot(t, func(r *http.Request) *http.Response {
+			if strings.Contains(r.URL.Path, "/compare/") {
+				return response(200, `{"status":"ahead","total_commits":300,"commits":[`+strings.Repeat(item("1")+",", 249)+item("2")+"]}")
+			}
+			if r.URL.Path == "/repos/test/repo/commits" && r.URL.Query().Get("sha") == headSHA && r.URL.Query().Get("per_page") == "5" {
+				fetchedLatest = true
+				return response(200, "["+item("f")+","+item("e")+","+item("d")+","+item("c")+","+item("b")+"]")
+			}
+			t.Fatalf("unexpected request %s", r.URL)
+			return nil
+		}, func(v url.Values) int { text = v.Get("text"); return 200 })
+		checkErr(t, b.notify(Watch{Destination: Destination{ChatID: "42"}, Repo: "test/repo", Branch: "main", SHA: strings.Repeat("a", 40)}, head))
+		if !fetchedLatest || !strings.Contains(text, "295 earlier") || strings.Index(text, "bbbbbbb") > strings.Index(text, "fffffff") {
+			t.Fatal(text)
+		}
+	})
+
+	t.Run("falls back to head on error", func(t *testing.T) {
+		var text string
+		b := testBot(t, func(r *http.Request) *http.Response {
+			if strings.Contains(r.URL.Path, "/compare/") {
+				return response(200, `{"status":"ahead","total_commits":300,"commits":[`+strings.Repeat(item("1")+",", 249)+item("2")+"]}")
+			}
+			return response(500, "")
+		}, func(v url.Values) int { text = v.Get("text"); return 200 })
+		checkErr(t, b.notify(Watch{Destination: Destination{ChatID: "42"}, Repo: "test/repo", Branch: "main", SHA: strings.Repeat("a", 40)}, head))
+		if !strings.Contains(text, "299 earlier") || !strings.Contains(text, "fffffff") || !strings.Contains(text, "Latest head commit") {
+			t.Fatal(text)
+		}
+	})
+}
+
+func TestMovedRepositoryAndValidation(t *testing.T) {
+	if !validRepo("emu_user/repo.name") {
+		t.Fatal("rejected EMU owner with underscore")
+	}
+	for _, bad := range []string{"main\x00bad", "main\x1fbad", "main\x7fbad", "bad branch"} {
+		if validBranch(bad) {
+			t.Fatalf("accepted invalid branch %q", bad)
+		}
+	}
+	for raw, want := range map[string]string{
+		"https://www.github.com/Owner/Repo.git/": "owner/repo",
+		"http://github.com/Owner/Repo.git":       "owner/repo",
+		"https://github.com/Owner/Repo/":         "owner/repo",
+		"Owner/Repo.GIT":                         "owner/repo",
+	} {
+		if got := normalizeRepo(raw); got != want {
+			t.Fatalf("normalizeRepo(%q) = %q, want %q", raw, got, want)
+		}
+	}
+
+	calls := 0
+	var warnings []string
+	b := testBot(t, func(r *http.Request) *http.Response {
+		calls++
+		return response(301, "")
+	}, func(v url.Values) int {
+		warnings = append(warnings, v.Get("text"))
+		return 200
+	})
+	_, err := b.db.Exec(insertWatch, "42", 0, "old/repo", "main", strings.Repeat("a", 40), "", false)
+	checkErr(t, err)
+	checkErr(t, b.poll())
+	if calls != 1 || len(warnings) != 1 || !strings.Contains(warnings[0], "moved or was renamed") {
+		t.Fatalf("calls=%d warnings=%v", calls, warnings)
+	}
+	if !getWatches(t, b)[0].AccessError {
+		t.Fatal("expected AccessError to be recorded")
+	}
+}
+
+func TestDatabasePermissionsAndTokenCleanup(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "existing.db")
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		checkErr(t, os.WriteFile(p, nil, 0644))
+		checkErr(t, os.Chmod(p, 0644))
+	}
+	db, err := openDatabase(path, "42")
+	checkErr(t, err)
+	defer db.Close()
+	for _, p := range []string{path, path + "-wal", path + "-shm"} {
+		info, err := os.Stat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		checkErr(t, err)
+		if info.Mode().Perm() != 0600 {
+			t.Fatalf("%s has mode %o, want 0600", p, info.Mode().Perm())
+		}
+	}
+
+	b := &Bot{db: db}
+	w1 := Watch{Destination: Destination{ChatID: "42"}, Repo: "org/repo", Branch: "main", SHA: strings.Repeat("a", 40)}
+	w2 := Watch{Destination: Destination{ChatID: "-100"}, Repo: "org/repo", Branch: "main", SHA: strings.Repeat("a", 40)}
+	_, err = db.Exec(insertWatch, w1.Destination.ChatID, 0, w1.Repo, w1.Branch, w1.SHA, "", false)
+	checkErr(t, err)
+	_, err = db.Exec(insertWatch, w2.Destination.ChatID, 0, w2.Repo, w2.Branch, w2.SHA, "", false)
+	checkErr(t, err)
+	_, err = db.Exec("INSERT INTO repository_tokens(repo,token_name) VALUES(?,?)", "org/repo", "GITHUB_TOKEN_1")
+	checkErr(t, err)
+
+	removed, err := b.removeWatch(w1)
+	checkErr(t, err)
+	if !removed {
+		t.Fatal("expected w1 removal")
+	}
+	var count int
+	checkErr(t, db.QueryRow("SELECT COUNT(*) FROM repository_tokens WHERE repo='org/repo'").Scan(&count))
+	if count != 1 {
+		t.Fatal("token preference removed while another watch still exists")
+	}
+
+	removed, err = b.removeWatch(w2)
+	checkErr(t, err)
+	if !removed {
+		t.Fatal("expected w2 removal")
+	}
+	checkErr(t, db.QueryRow("SELECT COUNT(*) FROM repository_tokens WHERE repo='org/repo'").Scan(&count))
+	if count != 0 {
+		t.Fatal("orphaned token preference was not deleted")
+	}
+}
+
+func TestTelegramErrorDescriptionAndRedaction(t *testing.T) {
+	b := testBot(t, nil, nil)
+	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		return response(400, `{"ok":false,"description":"Bad Request: bad token 123:fake here"}`), nil
+	})
+	_, err := b.telegram("sendMessage", url.Values{})
+	if err == nil || !strings.Contains(err.Error(), "Bad Request") || !strings.Contains(err.Error(), "[redacted]") || strings.Contains(err.Error(), "123:fake") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestGracefulShutdownAndTelegramRetry(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	b := testBot(t, func(r *http.Request) *http.Response {
+		return response(200, "["+item("b")+"]")
+	}, nil)
+	b.ctx = ctx
+	b.config.Sleep = 300
+	var polls atomic.Int32
+	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/bot123:fake/getMe":
+			return response(200, `{"ok":true,"result":{"username":"mybot"}}`), nil
+		case "/bot123:fake/setMyCommands":
+			return response(200, `{"ok":true,"result":true}`), nil
+		case "/repos/test/repo/commits":
+			n := polls.Add(1)
+			if n == 2 {
+				cancel()
+			}
+			return response(200, "["+item("b")+"]"), nil
+		case "/repos/test/repo/compare/" + strings.Repeat("a", 40) + "..." + strings.Repeat("b", 40):
+			return response(200, `{"status":"ahead","total_commits":1,"commits":[`+item("b")+"]}"), nil
+		case "/bot123:fake/sendMessage":
+			return response(429, `{"ok":false,"parameters":{"retry_after":1}}`), nil
+		case "/bot123:fake/getUpdates":
+			<-req.Context().Done()
+			return nil, req.Context().Err()
+		}
+		t.Fatalf("unexpected request %s", req.URL)
+		return nil, nil
+	})
+	_, err := b.db.Exec(insertWatch, "42", 0, "test/repo", "main", strings.Repeat("a", 40), "", false)
+	checkErr(t, err)
+
+	start := time.Now()
+	done := make(chan error, 1)
+	go func() { done <- b.Run() }()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatal(err)
+		}
+	case <-time.After(4 * time.Second):
+		cancel()
+		t.Fatal("run did not reschedule after Telegram 429 or exit on cancel")
+	}
+	if polls.Load() < 2 || time.Since(start) > 4*time.Second {
+		t.Fatalf("polls=%d elapsed=%v", polls.Load(), time.Since(start))
+	}
+}
+
+func TestStartProfileAndRegisterCommands(t *testing.T) {
+	prev := startupBackoff
+	startupBackoff = time.Millisecond
+	t.Cleanup(func() { startupBackoff = prev })
+
+	attempts := 0
+	var commandsPayload string
+	b := testBot(t, nil, nil)
+	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		switch req.URL.Path {
+		case "/bot123:fake/getMe":
+			attempts++
+			if attempts < 3 {
+				return response(502, `{"ok":false,"description":"Bad Gateway"}`), nil
+			}
+			return response(200, `{"ok":true,"result":{"username":"MyBot"}}`), nil
+		case "/bot123:fake/setMyCommands":
+			checkErr(t, req.ParseForm())
+			commandsPayload = req.PostForm.Get("commands")
+			return response(200, `{"ok":true,"result":true}`), nil
+		}
+		t.Fatalf("unexpected request %s", req.URL)
+		return nil, nil
+	})
+	username, err := b.startProfile()
+	checkErr(t, err)
+	if username != "MyBot" || attempts != 3 {
+		t.Fatalf("username=%q attempts=%d", username, attempts)
+	}
+	checkErr(t, b.registerCommands())
+	for _, cmd := range []string{`"list"`, `"watch"`, `"latest"`, `"unwatch"`, `"status"`, `"settings"`, `"id"`, `"help"`} {
+		if !strings.Contains(commandsPayload, cmd) {
+			t.Fatalf("missing %s in %s", cmd, commandsPayload)
+		}
+	}
+
+	attempts = 0
+	b.client.Transport = roundTrip(func(req *http.Request) (*http.Response, error) {
+		attempts++
+		return response(401, `{"ok":false,"description":"Unauthorized"}`), nil
+	})
+	if _, err := b.startProfile(); err == nil || attempts != 1 {
+		t.Fatalf("expected fast fail on 401, attempts=%d err=%v", attempts, err)
+	}
+}
+
+func TestStatusCommand(t *testing.T) {
+	replies := make(map[string]string)
+	b := testBotAnyChat(t, nil, func(v url.Values) int {
+		replies[v.Get("chat_id")] = v.Get("text")
+		return 200
+	})
+	b.lastPoll = time.Now().Add(-15 * time.Second)
+	b.githubRetry["keyA"] = time.Now().Add(45 * time.Second)
+	b.githubRetry[""] = time.Now().Add(30 * time.Second)
+	b.telegramRetry = time.Now().Add(10 * time.Second)
+	sha := strings.Repeat("a", 40)
+	_, err := b.db.Exec(insertWatch, "42", 0, "private/one", "main", sha, "", true)
+	checkErr(t, err)
+	_, err = b.db.Exec(insertWatch, "42", 0, "private/two", "main", sha, "", false)
+	checkErr(t, err)
+	_, err = b.db.Exec("UPDATE watches SET paused=1 WHERE repo='private/two'")
+	checkErr(t, err)
+	_, err = b.db.Exec(insertWatch, "-100", 0, "group/one", "main", sha, "", false)
+	checkErr(t, err)
+
+	// Reset telegramRetry just to allow the reply sendMessage in the mock.
+	b.telegramRetry = time.Time{}
+	checkErr(t, b.handle(command("/status")))
+	dm := replies["42"]
+	for _, want := range []string{"2 active, 1 paused, 1 access errors", "Destinations · 2", "GitHub tokens · 2 configured (1 cooling down)", "GitHub anonymous · cooling down", "Last poll ·"} {
+		if !strings.Contains(dm, want) {
+			t.Fatalf("missing %q in DM status:\n%s", want, dm)
+		}
+	}
+	for _, secret := range []string{"keyA", "keyB", "GITHUB_TOKEN_"} {
+		if strings.Contains(dm, secret) {
+			t.Fatalf("status leaked %q", secret)
+		}
+	}
+
+	checkErr(t, b.handle(groupCommand("/status", -100, 0)))
+	grp := replies["-100"]
+	if !strings.Contains(grp, "1 active, 0 paused, 0 access errors") {
+		t.Fatalf("unexpected group status:\n%s", grp)
+	}
+	for _, leak := range []string{"Destinations", "GitHub tokens", "GitHub anonymous", "private/"} {
+		if strings.Contains(grp, leak) {
+			t.Fatalf("group status leaked %q:\n%s", leak, grp)
+		}
 	}
 }
 

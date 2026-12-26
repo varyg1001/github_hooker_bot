@@ -1,4 +1,4 @@
-package main
+package bot
 
 import (
 	"database/sql"
@@ -68,8 +68,17 @@ func (b *Bot) github(repo, path, etag string, result any) (string, error) {
 	var firstErr error
 	for _, name := range b.tokenNames(repo, saved) {
 		token := b.config.GithubTokens[name]
-		if firstErr != nil && time.Now().Before(b.githubRetry[token]) {
-			continue
+		if time.Now().Before(b.githubRetry[token]) {
+			if name == "" {
+				if firstErr == nil {
+					firstErr = errRateLimit
+				}
+				etag = ""
+				continue
+			}
+			if firstErr != nil {
+				continue
+			}
 		}
 		next, err := b.githubAPI(token, endpoint, etag, result)
 		if err == nil {
@@ -82,10 +91,17 @@ func (b *Bot) github(repo, path, etag string, result any) (string, error) {
 			}
 			return next, nil
 		}
-		if !errors.Is(err, errAccess) || errors.Is(err, errInvalidRef) {
+		if name == "" && errors.Is(err, errRateLimit) {
+			if firstErr == nil {
+				firstErr = err
+			}
+			etag = ""
+			continue
+		}
+		if !errors.Is(err, errAccess) || errors.Is(err, errInvalidRef) || errors.Is(err, errMoved) {
 			return "", err
 		}
-		if firstErr == nil {
+		if firstErr == nil || errors.Is(firstErr, errRateLimit) {
 			firstErr = err
 		}
 		// Avoid reusing the failed credential's HTTP validator on a retry.

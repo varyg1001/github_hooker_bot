@@ -1,8 +1,7 @@
-package main
+package bot
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -17,13 +16,13 @@ type Destination struct {
 }
 
 type Watch struct {
-	Destination Destination `json:"-"`
-	Repo        string      `json:"repo"`
-	Branch      string      `json:"branch"`
-	SHA         string      `json:"sha"`
-	ETag        string      `json:"etag,omitempty"`
-	Paused      bool        `json:"-"`
-	AccessError bool        `json:"access_error,omitempty"`
+	Destination Destination
+	Repo        string
+	Branch      string
+	SHA         string
+	ETag        string
+	Paused      bool
+	AccessError bool
 }
 
 func openDatabase(filename, owner string) (*sql.DB, error) {
@@ -40,20 +39,29 @@ func openDatabase(filename, owner string) (*sql.DB, error) {
 		return nil, err
 	}
 	f.Close()
+	// Tighten permissions on pre-existing database files as well.
+	if err := os.Chmod(filename, 0600); err != nil {
+		return nil, err
+	}
+	for _, suffix := range []string{"-wal", "-shm"} {
+		if err := os.Chmod(filename+suffix, 0600); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return nil, err
+		}
+	}
 	db, err := sql.Open("sqlite", filename)
 	if err != nil {
 		return nil, err
 	}
 	// A single writer also keeps the connection-specific busy timeout consistent.
 	db.SetMaxOpenConns(1)
-	if err := initDatabase(db, owner, filepath.Join(filepath.Dir(filename), "cache.json")); err != nil {
+	if err := initDatabase(db, owner); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("initialize database: %w", err)
 	}
 	return db, nil
 }
 
-func initDatabase(db *sql.DB, owner, legacy string) error {
+func initDatabase(db *sql.DB, owner string) error {
 	for _, stmt := range []string{"PRAGMA busy_timeout=5000", "PRAGMA journal_mode=WAL"} {
 		if _, err := db.Exec(stmt); err != nil {
 			return err
@@ -87,9 +95,6 @@ func initDatabase(db *sql.DB, owner, legacy string) error {
 	switch {
 	case errors.Is(err, sql.ErrNoRows):
 		if _, err = tx.Exec("INSERT INTO installation(id,chat_id) VALUES(1,?)", owner); err != nil {
-			return err
-		}
-		if err := importWatches(tx, legacy, owner); err != nil {
 			return err
 		}
 	case err != nil:
@@ -139,35 +144,6 @@ func migrateWatches(tx *sql.Tx, owner string) error {
 	return nil
 }
 
-func importWatches(tx *sql.Tx, filename, owner string) error {
-	data, err := os.ReadFile(filename)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	var legacy struct {
-		ChatId  string  `json:"chat_id"`
-		Watches []Watch `json:"watches"`
-	}
-	if err := json.Unmarshal(data, &legacy); err != nil {
-		return fmt.Errorf("invalid cache.json: %w", err)
-	}
-	if legacy.ChatId != owner {
-		return errors.New("cache.json belongs to another Telegram owner")
-	}
-	for _, w := range legacy.Watches {
-		if !w.valid() {
-			return errors.New("invalid watch in cache.json")
-		}
-		if _, err := tx.Exec(insertWatch, owner, 0, w.Repo, w.Branch, w.SHA, w.ETag, w.AccessError); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
 const insertWatch = `INSERT INTO watches(chat_id,topic_id,repo,branch,sha,etag,access_error) VALUES(?,?,?,?,?,?,?)`
 
 func (w Watch) valid() bool {
@@ -212,5 +188,41 @@ func (b *Bot) removeWatch(w Watch) (bool, error) {
 		return false, err
 	}
 	n, err := result.RowsAffected()
-	return n > 0, err
+	if err != nil {
+		return false, err
+	}
+	if n > 0 {
+		if _, err := b.db.Exec("DELETE FROM repository_tokens WHERE repo=? AND NOT EXISTS(SELECT 1 FROM watches WHERE repo=?)", w.Repo, w.Repo); err != nil {
+			return true, err
+		}
+	}
+	return n > 0, nil
+}
+
+func (b *Bot) migrateChat(oldChat, newChat string) error {
+	if !validID(oldChat, false) || !validID(newChat, false) || oldChat == newChat {
+		return errors.New("invalid chat migration")
+	}
+	tx, err := b.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, stmt := range []string{
+		"UPDATE OR IGNORE watches SET chat_id=? WHERE chat_id=?",
+		"UPDATE OR IGNORE menu_settings SET chat_id=? WHERE chat_id=?",
+	} {
+		if _, err := tx.Exec(stmt, newChat, oldChat); err != nil {
+			return err
+		}
+	}
+	for _, stmt := range []string{
+		"DELETE FROM watches WHERE chat_id=?",
+		"DELETE FROM menu_settings WHERE chat_id=?",
+	} {
+		if _, err := tx.Exec(stmt, oldChat); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }

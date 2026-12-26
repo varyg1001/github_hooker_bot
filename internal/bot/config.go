@@ -1,4 +1,4 @@
-package main
+package bot
 
 import (
 	"bufio"
@@ -23,7 +23,7 @@ var tokenPattern = regexp.MustCompile(`^[0-9]+:[a-zA-Z0-9_-]+$`)
 
 var githubTokenName = regexp.MustCompile(`^GITHUB_TOKEN(_[A-Za-z0-9_-]+)?$`)
 
-func getMainConfig(filename string) (MainConfig, error) {
+func LoadConfig(filename string) (MainConfig, error) {
 	// Keep the process environment authoritative, including explicitly empty values.
 	values := make(map[string]string)
 	file, err := os.Open(filename)

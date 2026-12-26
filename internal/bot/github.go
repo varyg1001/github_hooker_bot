@@ -1,4 +1,4 @@
-package main
+package bot
 
 import (
 	"context"
@@ -6,14 +6,18 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"io"
 	"log"
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 )
+
+const maxGitHubResponseBytes = 10 << 20
 
 type Commit struct {
 	SHA    string `json:"sha"`
@@ -32,11 +36,12 @@ type Comparison struct {
 }
 
 var (
-	ownerPattern  = regexp.MustCompile(`^[a-z0-9-]{1,39}$`)
+	ownerPattern  = regexp.MustCompile(`^[a-z0-9_-]{1,39}$`)
 	repoPattern   = regexp.MustCompile(`^[a-z0-9_.-]{1,100}$`)
 	shaPattern    = regexp.MustCompile(`^[a-f0-9]{40}([a-f0-9]{24})?$`)
 	errAccess     = errors.New("check repository, branch and token access")
 	errInvalidRef = fmt.Errorf("empty repository or invalid branch: %w", errAccess)
+	errMoved      = fmt.Errorf("repository moved or renamed: %w", errAccess)
 	errRateLimit  = errors.New("GitHub rate limit reached, retrying later")
 	errNotFound   = fmt.Errorf("GitHub 404: %w", errAccess)
 )
@@ -47,20 +52,33 @@ func validRepo(repo string) bool {
 }
 
 func validBranch(branch string) bool {
-	return len(branch) <= 200 && !strings.ContainsAny(branch, " \r\n\t")
+	if len(branch) > 200 {
+		return false
+	}
+	for i := range len(branch) {
+		if branch[i] <= 0x20 || branch[i] == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func (b *Bot) githubAPI(token, path, etag string, result any) (string, error) {
 	if time.Now().Before(b.githubRetry[token]) {
 		return "", errRateLimit
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	timeout := 15 * time.Second
+	if strings.Contains(path, "/compare/") {
+		timeout = 25 * time.Second
+	}
+	ctx, cancel := context.WithTimeout(b.baseContext(), timeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/"+path, nil)
 	if err != nil {
 		return "", errors.New("invalid GitHub request")
 	}
 	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2026-03-10")
 	req.Header.Set("User-Agent", "github_hooker_bot")
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
@@ -78,10 +96,12 @@ func (b *Bot) githubAPI(token, path, etag string, result any) (string, error) {
 	case http.StatusNotModified:
 		return etag, nil
 	case http.StatusOK:
-		if err := json.NewDecoder(resp.Body).Decode(result); err != nil {
+		if err := json.NewDecoder(io.LimitReader(resp.Body, maxGitHubResponseBytes)).Decode(result); err != nil {
 			return "", errors.New("invalid GitHub response")
 		}
 		return resp.Header.Get("ETag"), nil
+	case http.StatusMovedPermanently, http.StatusPermanentRedirect:
+		return "", errMoved
 	case http.StatusNotFound:
 		return "", errNotFound
 	case http.StatusForbidden, http.StatusTooManyRequests:
@@ -98,6 +118,9 @@ func (b *Bot) githubAPI(token, path, etag string, result any) (string, error) {
 			if t := time.Unix(reset+1, 0); t.After(retry) {
 				retry = t
 			}
+		}
+		if b.githubRetry == nil {
+			b.githubRetry = make(map[string]time.Time)
 		}
 		b.githubRetry[token] = retry
 		return "", errRateLimit
@@ -180,10 +203,17 @@ func (b *Bot) displayWatch(w Watch) Watch {
 	}
 	var info repository
 	if _, err := b.github(w.Repo, "", "", &info); err == nil && info.DefaultBranch != "" && validBranch(info.DefaultBranch) {
+		now := time.Now()
 		if b.defaults == nil {
 			b.defaults = make(map[string]defaultBranch)
+		} else if len(b.defaults) > 64 {
+			for repo, entry := range b.defaults {
+				if !now.Before(entry.expires) {
+					delete(b.defaults, repo)
+				}
+			}
 		}
-		b.defaults[w.Repo] = defaultBranch{info.DefaultBranch, time.Now().Add(10 * time.Minute)}
+		b.defaults[w.Repo] = defaultBranch{info.DefaultBranch, now.Add(10 * time.Minute)}
 		w.Branch = info.DefaultBranch
 	}
 	return w
@@ -215,7 +245,7 @@ func (b *Bot) notify(w Watch, head Commit) error {
 	path := "compare/" + w.SHA + "..." + head.SHA
 	var diff Comparison
 	_, err := b.github(w.Repo, path, "", &diff)
-	if errors.Is(err, errNotFound) {
+	if errors.Is(err, errNotFound) || errors.Is(err, errInvalidRef) {
 		w = b.displayWatch(w)
 		return b.post(w.Destination, w.label()+"\nHistory unavailable. Current commit\n"+head.line(w.Repo), nil)
 	}
@@ -227,10 +257,11 @@ func (b *Bot) notify(w Watch, head Commit) error {
 	action := InlineKeyboardButton{Text: "Compare changes", URL: base + "/" + path}
 	lines := []string{w.label(), ""}
 	if diff.Status == "behind" {
+		action = InlineKeyboardButton{Text: "View commit", URL: base + "/commit/" + head.SHA}
 		lines = append(lines, "Branch moved back to", head.line(w.Repo))
 	} else {
-		if diff.Status != "ahead" && diff.Status != "diverged" || len(diff.Commits) == 0 {
-			return errors.New("invalid GitHub comparison")
+		if (diff.Status != "ahead" && diff.Status != "diverged") || len(diff.Commits) == 0 {
+			return b.post(w.Destination, w.label()+"\nHistory unavailable. Current commit\n"+head.line(w.Repo), nil)
 		}
 		if diff.Status == "diverged" {
 			lines = append(lines, "Branch history changed")
@@ -254,6 +285,17 @@ func (b *Bot) notify(w Watch, head Commit) error {
 		}
 		lines = append(lines, title, "")
 		recent := diff.Commits[max(0, len(diff.Commits)-5):]
+		// GitHub's compare endpoint returns the oldest 250 commits for larger batches.
+		if diff.Total > len(diff.Commits) && diff.Commits[len(diff.Commits)-1].SHA != head.SHA {
+			params := url.Values{"sha": {head.SHA}, "per_page": {"5"}}
+			var latestCommits []Commit
+			if _, err := b.github(w.Repo, "commits?"+params.Encode(), "", &latestCommits); err == nil && len(latestCommits) > 0 {
+				slices.Reverse(latestCommits)
+				recent = latestCommits
+			} else {
+				recent = []Commit{head}
+			}
+		}
 		if diff.Total > len(recent) {
 			lines = append(lines, fmt.Sprintf("… %d earlier", diff.Total-len(recent)))
 		}
@@ -274,7 +316,11 @@ func (b *Bot) check(w Watch) (Watch, error) {
 	head, etag, err := b.latest(w)
 	if err != nil {
 		if errors.Is(err, errAccess) && !w.AccessError {
-			if sendErr := b.post(w.Destination, w.label()+"\nCannot read this branch. Check access and the repository name.", nil); sendErr != nil {
+			msg := "Cannot read this branch. Check access and the repository name."
+			if errors.Is(err, errMoved) {
+				msg = "This repository moved or was renamed. Remove this watch and add the new name."
+			}
+			if sendErr := b.post(w.Destination, w.label()+"\n"+msg, nil); sendErr != nil {
 				return w, sendErr
 			}
 			w.AccessError = true
@@ -283,6 +329,43 @@ func (b *Bot) check(w Watch) (Watch, error) {
 	}
 	if head.SHA != "" && head.SHA != w.SHA {
 		if err := b.notify(w, head); err != nil {
+			var te *telegramError
+			if errors.As(err, &te) && te.migrateTo < 0 && w.Destination.ChatID != b.config.OwnerID {
+				oldChat := w.Destination.ChatID
+				newChat := strconv.FormatInt(te.migrateTo, 10)
+				if migrateErr := b.migrateChat(oldChat, newChat); migrateErr != nil {
+					log.Printf("[WARNING] %s: failed to migrate chat %s to %s: %v", w.Repo, oldChat, newChat, migrateErr)
+				} else {
+					w.Destination.ChatID = newChat
+					if b.config.DefaultChat.ChatID == oldChat {
+						notice := fmt.Sprintf("Chat <code>%s</code> upgraded to supergroup <code>%s</code>. Update TELEGRAM_CHAT_ID in .env and restart.", html.EscapeString(oldChat), html.EscapeString(newChat))
+						if notifyErr := b.post(Destination{ChatID: b.config.OwnerID}, notice, nil); notifyErr != nil {
+							log.Printf("[WARNING] %s: failed to notify owner about migrated chat: %v", w.Repo, notifyErr)
+						}
+					}
+					if retryErr := b.notify(w, head); retryErr == nil {
+						w.SHA = head.SHA
+						w.ETag = etag
+						w.AccessError = false
+						return w, nil
+					} else {
+						err = retryErr
+					}
+				}
+			}
+			if isPermanentDestinationError(err) {
+				w.Paused = true
+				if w.Destination.ChatID != b.config.OwnerID {
+					notice := fmt.Sprintf("Paused alerts for %s in chat <code>%s</code>", w.label(), html.EscapeString(w.Destination.ChatID))
+					if w.Destination.TopicID > 0 {
+						notice += fmt.Sprintf(" · topic <code>%d</code>", w.Destination.TopicID)
+					}
+					notice += ": " + html.EscapeString(err.Error())
+					if notifyErr := b.post(Destination{ChatID: b.config.OwnerID}, notice, nil); notifyErr != nil {
+						log.Printf("[WARNING] %s: failed to notify owner about paused watch: %v", w.Repo, notifyErr)
+					}
+				}
+			}
 			return w, err
 		}
 		w.SHA = head.SHA
@@ -303,6 +386,9 @@ func (b *Bot) poll() error {
 	b.heads = make(map[string]head)
 	defer func() { b.heads = nil }()
 	for _, w := range watches {
+		if b.baseContext().Err() != nil {
+			break
+		}
 		if w.Paused {
 			continue
 		}
@@ -311,7 +397,7 @@ func (b *Bot) poll() error {
 			log.Printf("[WARNING] %s: %v", w.Repo, err)
 		}
 		if updated != w {
-			_, err := b.db.Exec("UPDATE watches SET sha=?,etag=?,access_error=? WHERE chat_id=? AND topic_id=? AND repo=? AND branch=?", updated.SHA, updated.ETag, updated.AccessError, w.Destination.ChatID, w.Destination.TopicID, w.Repo, w.Branch)
+			_, err := b.db.Exec("UPDATE watches SET sha=?,etag=?,access_error=?,paused=? WHERE chat_id=? AND topic_id=? AND repo=? AND branch=?", updated.SHA, updated.ETag, updated.AccessError, updated.Paused, updated.Destination.ChatID, updated.Destination.TopicID, w.Repo, w.Branch)
 			if err != nil {
 				return err
 			}

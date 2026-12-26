@@ -1,4 +1,4 @@
-package main
+package bot
 
 import (
 	"crypto/rand"
@@ -276,14 +276,24 @@ func (m *menu) discover(filter string) error {
 		watching[w.Repo] = true
 	}
 	var items []choice
+	var showPage func(*menu, int) error
+	pageNum := 0
+	previous := func(m *menu) error { return showPage(m, pageNum) }
 	for _, r := range repos {
 		name := r.FullName
 		if watching[name] {
 			name += " ✓"
 		}
-		items = append(items, button(name, func(m *menu) error { return m.pickBranch(r, nil) }))
+		items = append(items, button(name, func(m *menu) error { return m.pickBranch(r, nil, previous) }))
 	}
-	return m.picker(text, items, 0, back)
+	showPage = func(m *menu, p int) error {
+		pages := max(1, (len(items)+pageSize-1)/pageSize)
+		pageNum = max(0, min(p, pages-1))
+		rows := page(items, pageNum, showPage)
+		rows = append(rows, []choice{button("Back", back)})
+		return m.show(text, rows...)
+	}
+	return showPage(m, 0)
 }
 
 func (m *menu) picker(text string, items []choice, n int, previous func(*menu) error) error {
@@ -317,7 +327,7 @@ func (m *menu) manage(selected Watch) error {
 		text := fmt.Sprintf("%s\n\nLast tracked · <a href=\"https://github.com/%s/commit/%s\">%s</a>\nNotifications · %s", display.label(), w.Repo, w.SHA, w.SHA[:7], status)
 		change := func(m *menu) error {
 			info := m.bot.displayWatch(Watch{Repo: w.Repo})
-			return m.pickBranch(repository{FullName: w.Repo, DefaultBranch: info.Branch}, &w)
+			return m.pickBranch(repository{FullName: w.Repo, DefaultBranch: info.Branch}, &w, func(m *menu) error { return m.manage(w) })
 		}
 		remove := func(m *menu) error {
 			return m.show("Stop watching "+display.label()+"?", []choice{button("Confirm unwatch", func(m *menu) error {
@@ -362,14 +372,10 @@ func (m *menu) pause(w Watch) error {
 	return m.manage(w)
 }
 
-func (m *menu) pickBranch(repo repository, old *Watch) error {
+func (m *menu) pickBranch(repo repository, old *Watch, previous func(*menu) error) error {
 	branches, err := m.bot.branches(repo.FullName)
 	if err != nil {
 		return m.failure(err)
-	}
-	previous := func(m *menu) error { return m.discover("") }
-	if old != nil {
-		previous = func(m *menu) error { return m.manage(*old) }
 	}
 	var items []choice
 	for _, branch := range branches {

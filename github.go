@@ -167,7 +167,7 @@ func (b *Bot) notify(w Watch, head Commit) error {
 	var diff Comparison
 	_, err := b.github(w.Repo, path, "", &diff)
 	if errors.Is(err, errNotFound) {
-		return b.post(w.label()+"\nHistory unavailable. Current commit\n"+head.line(w.Repo), nil)
+		return b.post(w.Destination, w.label()+"\nHistory unavailable. Current commit\n"+head.line(w.Repo), nil)
 	}
 	if err != nil {
 		return err
@@ -196,7 +196,7 @@ func (b *Bot) notify(w Watch, head Commit) error {
 		}
 	}
 	base := "https://github.com/" + w.Repo
-	return b.post(strings.Join(lines, "\n"), [][]InlineKeyboardButton{{
+	return b.post(w.Destination, strings.Join(lines, "\n"), [][]InlineKeyboardButton{{
 		{Text: "🔗 Repository", URL: base}, {Text: "Compare changes", URL: base + "/" + path},
 	}})
 }
@@ -205,7 +205,7 @@ func (b *Bot) check(w Watch) (Watch, error) {
 	head, etag, err := b.latest(w)
 	if err != nil {
 		if errors.Is(err, errAccess) && !w.AccessError {
-			if sendErr := b.post(w.label()+"\nCannot read this branch. Check access and the repository name.", nil); sendErr != nil {
+			if sendErr := b.post(w.Destination, w.label()+"\nCannot read this branch. Check access and the repository name.", nil); sendErr != nil {
 				return w, sendErr
 			}
 			w.AccessError = true
@@ -224,10 +224,10 @@ func (b *Bot) check(w Watch) (Watch, error) {
 }
 
 func (b *Bot) poll() error {
-	if b.config.ChatId == "" || b.db == nil {
+	if b.config.OwnerID == "" || b.db == nil {
 		return errors.New("missing Telegram owner")
 	}
-	watches, err := b.watches()
+	watches, err := b.watches(nil)
 	if err != nil {
 		return err
 	}
@@ -237,7 +237,7 @@ func (b *Bot) poll() error {
 			log.Printf("[WARNING] %s: %v", w.Repo, err)
 		}
 		if updated != w {
-			_, err := b.db.Exec("UPDATE watches SET sha=?,etag=?,access_error=? WHERE repo=? AND branch=?", updated.SHA, updated.ETag, updated.AccessError, w.Repo, w.Branch)
+			_, err := b.db.Exec("UPDATE watches SET sha=?,etag=?,access_error=? WHERE chat_id=? AND topic_id=? AND repo=? AND branch=?", updated.SHA, updated.ETag, updated.AccessError, w.Destination.ChatID, w.Destination.TopicID, w.Repo, w.Branch)
 			if err != nil {
 				return err
 			}

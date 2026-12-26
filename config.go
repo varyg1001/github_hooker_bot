@@ -12,7 +12,8 @@ import (
 
 type MainConfig struct {
 	BotToken     string
-	ChatId       string
+	OwnerID      string
+	DefaultChat  Destination
 	Sleep        int
 	GithubToken  string
 	GithubTokens map[string]string
@@ -58,16 +59,37 @@ func parseConfig(values map[string]string, environ []string) (MainConfig, error)
 		key, value, _ := strings.Cut(entry, "=")
 		values[key] = value
 	}
-	config := MainConfig{BotToken: values["TELEGRAM_BOT_TOKEN"], ChatId: values["TELEGRAM_CHAT_ID"], Sleep: 300,
-		GithubToken: values["GITHUB_TOKEN"], GithubTokens: make(map[string]string), DatabasePath: values["DATABASE_PATH"]}
+	config := MainConfig{
+		BotToken:     values["TELEGRAM_BOT_TOKEN"],
+		OwnerID:      values["TELEGRAM_OWNER_ID"],
+		Sleep:        300,
+		GithubToken:  values["GITHUB_TOKEN"],
+		GithubTokens: make(map[string]string),
+		DatabasePath: values["DATABASE_PATH"],
+	}
 	if !tokenPattern.MatchString(config.BotToken) {
 		return config, errors.New("set TELEGRAM_BOT_TOKEN in .env to the token from BotFather")
 	}
-	if config.ChatId != "" {
-		id, err := strconv.ParseInt(config.ChatId, 10, 64)
-		if err != nil || id < 1 || strconv.FormatInt(id, 10) != config.ChatId {
-			return config, errors.New("TELEGRAM_CHAT_ID must be your positive user ID or empty for setup")
+	chat := values["TELEGRAM_CHAT_ID"]
+	// The original private-only configuration used the owner ID as chat ID.
+	if config.OwnerID == "" && validID(chat, true) {
+		config.OwnerID = chat
+	}
+	if config.OwnerID != "" && !validID(config.OwnerID, true) {
+		return config, errors.New("TELEGRAM_OWNER_ID must be a positive Telegram user ID")
+	}
+	if chat != "" && chat != config.OwnerID && !validID(chat, false) {
+		return config, errors.New("TELEGRAM_CHAT_ID must be a negative group ID or your own Telegram user ID")
+	}
+	if chat != "" && config.OwnerID == "" {
+		return config, errors.New("set TELEGRAM_OWNER_ID to your positive user ID when configuring a group")
+	}
+	config.DefaultChat.ChatID = chat
+	if topic := values["TELEGRAM_TOPIC_ID"]; topic != "" {
+		if !validID(chat, false) || !validID(topic, true) {
+			return config, errors.New("TELEGRAM_TOPIC_ID requires a positive topic ID and a negative TELEGRAM_CHAT_ID")
 		}
+		config.DefaultChat.TopicID, _ = strconv.ParseInt(topic, 10, 64)
 	}
 	if seconds := values["GITHUB_POLL_INTERVAL"]; seconds != "" {
 		n, err := strconv.Atoi(seconds)
@@ -90,4 +112,9 @@ func parseConfig(values map[string]string, environ []string) (MainConfig, error)
 		config.GithubTokens[owner] = token
 	}
 	return config, nil
+}
+
+func validID(value string, positive bool) bool {
+	id, err := strconv.ParseInt(value, 10, 64)
+	return err == nil && id != 0 && (id > 0) == positive && strconv.FormatInt(id, 10) == value
 }

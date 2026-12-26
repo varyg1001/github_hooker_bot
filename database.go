@@ -11,12 +11,18 @@ import (
 	_ "modernc.org/sqlite"
 )
 
+type Destination struct {
+	ChatID  string
+	TopicID int64
+}
+
 type Watch struct {
-	Repo        string `json:"repo"`
-	Branch      string `json:"branch"`
-	SHA         string `json:"sha"`
-	ETag        string `json:"etag,omitempty"`
-	AccessError bool   `json:"access_error,omitempty"`
+	Destination Destination `json:"-"`
+	Repo        string      `json:"repo"`
+	Branch      string      `json:"branch"`
+	SHA         string      `json:"sha"`
+	ETag        string      `json:"etag,omitempty"`
+	AccessError bool        `json:"access_error,omitempty"`
 }
 
 func openDatabase(filename, owner string) (*sql.DB, error) {
@@ -55,10 +61,7 @@ func initDatabase(db *sql.DB, owner, legacy string) error {
  )`); err != nil {
 		return err
 	}
-	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS watches (
-    repo TEXT NOT NULL, branch TEXT NOT NULL, sha TEXT NOT NULL, etag TEXT NOT NULL,
-    access_error INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(repo,branch)
- )`); err != nil {
+	if err := migrateWatches(tx, owner); err != nil {
 		return err
 	}
 	var saved string
@@ -77,6 +80,37 @@ func initDatabase(db *sql.DB, owner, legacy string) error {
 		return errors.New("database belongs to another Telegram owner, choose a separate DATABASE_PATH")
 	}
 	return tx.Commit()
+}
+
+// A private watch must never start publishing to a newly configured group.
+func migrateWatches(tx *sql.Tx, owner string) error {
+	var legacy bool
+	if err := tx.QueryRow(`SELECT EXISTS(SELECT 1 FROM pragma_table_info('watches') WHERE name='repo')
+        AND NOT EXISTS(SELECT 1 FROM pragma_table_info('watches') WHERE name='chat_id')`).Scan(&legacy); err != nil {
+		return err
+	}
+	if legacy {
+		if _, err := tx.Exec("ALTER TABLE watches RENAME TO private_watches"); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS watches (
+        chat_id TEXT NOT NULL, topic_id INTEGER NOT NULL DEFAULT 0,
+        repo TEXT NOT NULL, branch TEXT NOT NULL, sha TEXT NOT NULL, etag TEXT NOT NULL,
+        access_error INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(chat_id,topic_id,repo,branch)
+    )`); err != nil {
+		return err
+	}
+	if legacy {
+		if _, err := tx.Exec(`INSERT INTO watches(chat_id,topic_id,repo,branch,sha,etag,access_error)
+            SELECT ?,0,repo,branch,sha,etag,access_error FROM private_watches`, owner); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("DROP TABLE private_watches"); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func importWatches(tx *sql.Tx, filename, owner string) error {
@@ -101,21 +135,27 @@ func importWatches(tx *sql.Tx, filename, owner string) error {
 		if !w.valid() {
 			return errors.New("invalid watch in cache.json")
 		}
-		if _, err := tx.Exec(insertWatch, w.Repo, w.Branch, w.SHA, w.ETag, w.AccessError); err != nil {
+		if _, err := tx.Exec(insertWatch, owner, 0, w.Repo, w.Branch, w.SHA, w.ETag, w.AccessError); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-const insertWatch = `INSERT INTO watches(repo,branch,sha,etag,access_error) VALUES(?,?,?,?,?)`
+const insertWatch = `INSERT INTO watches(chat_id,topic_id,repo,branch,sha,etag,access_error) VALUES(?,?,?,?,?,?,?)`
 
 func (w Watch) valid() bool {
 	return validRepo(w.Repo) && validBranch(w.Branch) && shaPattern.MatchString(w.SHA)
 }
 
-func (b *Bot) watches() ([]Watch, error) {
-	rows, err := b.db.Query("SELECT repo,branch,sha,etag,access_error FROM watches ORDER BY repo,branch")
+func (b *Bot) watches(dest *Destination) ([]Watch, error) {
+	query := "SELECT chat_id,topic_id,repo,branch,sha,etag,access_error FROM watches"
+	var args []any
+	if dest != nil {
+		query += " WHERE chat_id=? AND topic_id=?"
+		args = []any{dest.ChatID, dest.TopicID}
+	}
+	rows, err := b.db.Query(query+" ORDER BY repo,branch,chat_id,topic_id", args...)
 	if err != nil {
 		return nil, err
 	}
@@ -123,7 +163,7 @@ func (b *Bot) watches() ([]Watch, error) {
 	var watches []Watch
 	for rows.Next() {
 		var w Watch
-		if err := rows.Scan(&w.Repo, &w.Branch, &w.SHA, &w.ETag, &w.AccessError); err != nil {
+		if err := rows.Scan(&w.Destination.ChatID, &w.Destination.TopicID, &w.Repo, &w.Branch, &w.SHA, &w.ETag, &w.AccessError); err != nil {
 			return nil, err
 		}
 		if !w.valid() {

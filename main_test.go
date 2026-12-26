@@ -23,6 +23,19 @@ func response(status int, body string) *http.Response {
 
 func testBot(t *testing.T, github func(*http.Request) *http.Response, telegram func(url.Values) int) *Bot {
 	t.Helper()
+	if telegram == nil {
+		return testBotAnyChat(t, github, nil)
+	}
+	return testBotAnyChat(t, github, func(v url.Values) int {
+		if v.Get("chat_id") != "42" {
+			t.Fatal("wrong recipient")
+		}
+		return telegram(v)
+	})
+}
+
+func testBotAnyChat(t *testing.T, github func(*http.Request) *http.Response, telegram func(url.Values) int) *Bot {
+	t.Helper()
 	client := &http.Client{Transport: roundTrip(func(req *http.Request) (*http.Response, error) {
 		switch req.URL.Host {
 		case "api.github.com":
@@ -37,9 +50,6 @@ func testBot(t *testing.T, github func(*http.Request) *http.Response, telegram f
 			if err := req.ParseForm(); err != nil {
 				t.Fatal(err)
 			}
-			if req.PostForm.Get("chat_id") != "42" {
-				t.Fatal("wrong recipient")
-			}
 			status := telegram(req.PostForm)
 			if status == 200 {
 				return response(status, `{"ok":true,"result":{}}`), nil
@@ -52,7 +62,7 @@ func testBot(t *testing.T, github func(*http.Request) *http.Response, telegram f
 	filename := filepath.Join(t.TempDir(), "state.db")
 	db, err := openDatabase(filename, "42")
 	checkErr(t, err)
-	b := &Bot{config: MainConfig{DatabasePath: filename, BotToken: "123:fake", ChatId: "42", GithubTokens: map[string]string{"private": "keyA", "other": "keyB"}},
+	b := &Bot{config: MainConfig{DatabasePath: filename, BotToken: "123:fake", OwnerID: "42", GithubTokens: map[string]string{"private": "keyA", "other": "keyB"}},
 		db: db, client: client, username: "mybot", githubRetry: map[string]time.Time{}}
 	t.Cleanup(func() { b.db.Close() })
 	return b
@@ -60,7 +70,7 @@ func testBot(t *testing.T, github func(*http.Request) *http.Response, telegram f
 
 func getWatches(t *testing.T, b *Bot) []Watch {
 	t.Helper()
-	watches, err := b.watches()
+	watches, err := b.watches(nil)
 	checkErr(t, err)
 	return watches
 }
@@ -114,10 +124,10 @@ func TestSetup(t *testing.T) {
 		}
 		return 200
 	})
-	b.config.ChatId = ""
+	b.config.OwnerID = ""
 	checkErr(t, b.handle(command("/watch private/repo")))
 	checkErr(t, b.handle(command("/start")))
-	if count != 1 || b.config.ChatId != "" {
+	if count != 1 || b.config.OwnerID != "" {
 		t.Fatal("unsafe setup")
 	}
 }
@@ -232,7 +242,7 @@ func TestAccessFailureIsolation(t *testing.T) {
 		return nil
 	}, func(v url.Values) int { messages++; return 200 })
 	for _, repo := range []string{"private/a", "other/b", "public/c"} {
-		_, err := b.db.Exec(insertWatch, repo, "", strings.Repeat("a", 40), "", false)
+		_, err := b.db.Exec(insertWatch, "42", 0, repo, "", strings.Repeat("a", 40), "", false)
 		checkErr(t, err)
 	}
 	checkErr(t, b.poll())
@@ -275,12 +285,12 @@ func TestCommands(t *testing.T) {
 
 func TestTelegramFailure(t *testing.T) {
 	b := testBot(t, nil, func(url.Values) int { return 429 })
-	if b.post("hello", nil) == nil || time.Until(b.telegramRetry) < 29*time.Second {
+	if b.post(Destination{ChatID: "42"}, "hello", nil) == nil || time.Until(b.telegramRetry) < 29*time.Second {
 		t.Fatal("ignored retry_after")
 	}
 	b.telegramRetry = time.Time{}
 	b.client.Transport = roundTrip(func(r *http.Request) (*http.Response, error) { return nil, errors.New(r.URL.String()) })
-	if err := b.post("hello", nil); err == nil || strings.Contains(err.Error(), "fake") {
+	if err := b.post(Destination{ChatID: "42"}, "hello", nil); err == nil || strings.Contains(err.Error(), "fake") {
 		t.Fatal("token exposed or missing error")
 	}
 }
@@ -296,6 +306,8 @@ DATABASE_PATH=data/state.db
 `), 0600))
 	t.Setenv("TELEGRAM_BOT_TOKEN", "123:override")
 	t.Setenv("TELEGRAM_CHAT_ID", "42")
+	t.Setenv("TELEGRAM_OWNER_ID", "")
+	t.Setenv("TELEGRAM_TOPIC_ID", "")
 	t.Setenv("GITHUB_POLL_INTERVAL", "30")
 	t.Setenv("DATABASE_PATH", "data/state.db")
 	cfg, err := getMainConfig(path)
@@ -373,7 +385,7 @@ func TestHistoryChanges(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var text string
 			b := testBot(t, func(r *http.Request) *http.Response { return response(tc.code, tc.body) }, func(v url.Values) int { text = v.Get("text"); return 200 })
-			checkErr(t, b.notify(Watch{Repo: "test/repo", Branch: "<branch>", SHA: strings.Repeat("a", 40)}, Commit{SHA: strings.Repeat("c", 40)}))
+			checkErr(t, b.notify(Watch{Destination: Destination{ChatID: "42"}, Repo: "test/repo", Branch: "<branch>", SHA: strings.Repeat("a", 40)}, Commit{SHA: strings.Repeat("c", 40)}))
 			if !strings.Contains(text, tc.expected) || strings.Count(text, "/commit/") != tc.links || !strings.Contains(text, "&lt;branch&gt;") {
 				t.Fatal(text)
 			}

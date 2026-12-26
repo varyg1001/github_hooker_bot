@@ -32,8 +32,8 @@ func (b *Bot) run() error {
 	}
 	b.username = strings.ToLower(user.Username)
 	log.Printf("Started @%s", user.Username)
-	if b.config.ChatId == "" {
-		log.Print("Setup only. Send /start privately, set TELEGRAM_CHAT_ID and restart.")
+	if b.config.OwnerID == "" {
+		log.Print("Setup only. Send /start privately, set TELEGRAM_OWNER_ID and restart.")
 	}
 
 	var offset int64
@@ -43,7 +43,7 @@ func (b *Bot) run() error {
 			time.Sleep(delay)
 		}
 		if time.Now().After(nextCheck) {
-			if b.config.ChatId != "" {
+			if b.config.OwnerID != "" {
 				if err := b.poll(); err != nil {
 					return err
 				}
@@ -83,8 +83,8 @@ func main() {
 		githubRetry: make(map[string]time.Time),
 		client:      &http.Client{Timeout: 40 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
 	}
-	if config.ChatId != "" {
-		bot.db, err = openDatabase(config.DatabasePath, config.ChatId)
+	if config.OwnerID != "" {
+		bot.db, err = openDatabase(config.DatabasePath, config.OwnerID)
 		if err != nil {
 			log.Fatal(err)
 		}

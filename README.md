@@ -1,6 +1,6 @@
 # github_hooker_bot
 
-A self-hosted Telegram bot for tracking commits across public and private GitHub repositories. Run one Go binary or Docker container for your own Telegram account. It only needs outbound HTTPS.
+A self-hosted Telegram bot for tracking commits across public and private GitHub repositories. Run one Go binary or Docker container for your Telegram account, groups and forum topics. It only needs outbound HTTPS.
 
 Send `/watch varyg1001/nyaa-rss-to-tg` to follow the default branch. The bot confirms the current commit and sends a summary when the branch changes.
 
@@ -23,7 +23,7 @@ mkdir -p data
 chmod 700 data
 ```
 
-Set `TELEGRAM_BOT_TOKEN` in `.env`. Leave `TELEGRAM_CHAT_ID` blank for the first run. Choose one way to start the bot.
+Set `TELEGRAM_BOT_TOKEN` in `.env`. Set `TELEGRAM_OWNER_ID` to your positive Telegram user ID. To discover it, leave all IDs blank, start the bot and send `/start` privately. Save your ID and restart. Choose one way to start the bot.
 
 ### Docker Compose
 
@@ -46,11 +46,28 @@ go run .
 
 Stop the process with Ctrl+C and run `go run .` again after editing `.env`. To produce a standalone binary, run `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" .`.
 
+## Groups and topics
+
+Only the configured owner can run commands. Add the bot to a group where it can send messages. Send commands from your personal account, with anonymous admin mode off. In a group, address the bot explicitly, replacing `YourBot` with its actual username.
+
+```text
+/id@YourBot
+/watch@YourBot owner/repo main
+/list@YourBot
+/unwatch@YourBot owner/repo main
+```
+
+- **Group or forum topic** — run `/watch` in the exact destination. Repeat in another chat or topic to receive separate notifications there. Each destination has its own subscriptions and delivery history.
+- **Private chat** — by default, watches stay private. To manage one group from your DM, set `TELEGRAM_CHAT_ID` to its negative ID and optionally set `TELEGRAM_TOPIC_ID` to the topic number. Leave the topic blank for a regular group or the general chat. Restart after editing the config.
+- **Private override** — when a default group is configured, use `/watch owner/repo --here`, `/list --here` and `/unwatch owner/repo --here` in your DM for private subscriptions. Existing private watches remain private after upgrading. Changing the default never moves a saved subscription.
+
+Command replies, including `/latest`, go back to the chat or topic where you sent them. In a DM use `/settings` to check the destination for new alerts. Group members can see commit details even if they cannot open the repository on GitHub. Check the audience before watching a private repository.
+
 ## Test a private repository
 
 Each self-hosted instance reads its own tokens from the environment. A single fine-grained token can cover several repositories under the same owner. For another organization, create a separate token and set its owner-specific variable, e.g. `GITHUB_TOKEN_MY_ORG` for `my-org`.
 
-1. Send `/start` privately to your bot. During setup it only returns the sender's numeric ID. No one can claim ownership through Telegram. Save your own ID as `TELEGRAM_CHAT_ID`.
+1. Send `/start` privately to your bot. During setup it only returns the sender's numeric ID. No one can claim ownership through Telegram. Save your own ID as `TELEGRAM_OWNER_ID`.
 2. Create a [fine-grained GitHub token](https://github.com/settings/personal-access-tokens/new?name=github_hooker_bot&contents=read) for the repository owner. Choose **Only select repositories** and include a private test repository that has at least one commit. Grant **Contents → Read-only**. Organizations may require approval. See [GitHub's token guide](https://docs.github.com/en/authentication/keeping-your-account-and-data-secure/managing-your-personal-access-tokens) and [commit permissions](https://docs.github.com/en/rest/commits/commits).
 3. Put the token in `GITHUB_TOKEN` or the matching owner variable. Set `GITHUB_POLL_INTERVAL=30` for a short test and restart the bot.
 4. Send `/latest owner/repo`, then `/watch owner/repo` with your actual repository name. Both should show the current commit. Check `/list` for one subscription.
@@ -66,7 +83,9 @@ The binary reads simple `KEY=value` lines from `.env`. Process environment varia
 | Variable | Purpose |
 | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | Required BotFather token |
-| `TELEGRAM_CHAT_ID` | Owner's positive Telegram user ID. Leave blank for setup only |
+| `TELEGRAM_OWNER_ID` | Positive Telegram user ID authorized to manage subscriptions |
+| `TELEGRAM_CHAT_ID` | Optional default group for commands sent in a DM. A legacy positive ID alone still sets the private owner |
+| `TELEGRAM_TOPIC_ID` | Optional positive topic number in the default group |
 | `GITHUB_TOKEN` | Optional fallback token for all GitHub API requests without a matching owner token |
 | `GITHUB_TOKEN_VARYG1001` | Example override for `varyg1001/*`. Replace hyphens with underscores, e.g. `GITHUB_TOKEN_MY_ORG` for `my-org` |
 | `GITHUB_POLL_INTERVAL` | Seconds between checks, 15 to 86400, default 300 |
@@ -76,7 +95,7 @@ Without a matching or fallback token the bot checks public repositories anonymou
 
 ### Upgrading from JSON
 
-Copy the old `bot_token`, `chat_id` and `sleep` values into the corresponding environment variables. Move each `github_tokens` entry to its owner-specific variable. The first startup with a configured Telegram owner automatically imports a matching `cache.json` beside the new database. The old file remains unchanged. Each database belongs to one Telegram ID. To switch accounts, use a separate data directory without the old cache.
+Copy the old `bot_token`, private `chat_id` and `sleep` values into `TELEGRAM_BOT_TOKEN`, `TELEGRAM_OWNER_ID` and `GITHUB_POLL_INTERVAL` respectively. Move each `github_tokens` entry to its owner-specific variable. The first startup with a configured Telegram owner automatically imports a matching `cache.json` beside the new database. The old file remains unchanged. Each database belongs to one Telegram ID. To switch accounts, use a separate data directory without the old cache.
 
 ## Commands
 
@@ -86,7 +105,8 @@ Copy the old `bot_token`, `chat_id` and `sleep` values into the corresponding en
 | `/latest owner/repo [branch]` | Preview the latest commit without subscribing |
 | `/list` | Show subscriptions and access warnings |
 | `/unwatch owner/repo [branch]` | Remove the matching subscription |
-| `/settings` | Show the watch count and polling interval |
+| `/id` | Show the current chat ID and topic number (0 for no topic) |
+| `/settings` | Show the alert destination, watch count and polling interval |
 | `/help` | Show usage |
 
 You can also paste a GitHub repository URL in place of `owner/repo`. Branch names are case-sensitive. Omit the branch to track the repository's default branch. Use the same form when removing a watch. The aliases `/newintegration`, `/listintegrations` and `/delintegration` work too.

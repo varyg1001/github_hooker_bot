@@ -17,6 +17,8 @@ type Bot struct {
 	username      string
 	githubRetry   map[string]time.Time
 	telegramRetry time.Time
+	pending       *deviceLogin
+	login         *githubSession
 }
 
 func (b *Bot) run() error {
@@ -42,6 +44,12 @@ func (b *Bot) run() error {
 		if delay := time.Until(b.telegramRetry); delay > 0 {
 			time.Sleep(delay)
 		}
+		if b.pending != nil && !time.Now().Before(b.pending.Next) {
+			if err := b.pollLogin(); err != nil {
+				log.Printf("[ERROR] %v", err)
+			}
+			continue
+		}
 		if time.Now().After(nextCheck) {
 			if b.config.ChatId != "" {
 				if err := b.poll(); err != nil {
@@ -53,7 +61,11 @@ func (b *Bot) run() error {
 				continue
 			}
 		}
-		timeout := max(1, min(25, int(time.Until(nextCheck).Seconds())))
+		wake := nextCheck
+		if b.pending != nil && b.pending.Next.Before(wake) {
+			wake = b.pending.Next
+		}
+		timeout := max(1, min(25, int(time.Until(wake).Seconds())))
 		updates, err := b.getUpdates(offset, timeout)
 		if err != nil {
 			log.Printf("[ERROR] %v", err)
@@ -89,6 +101,9 @@ func main() {
 			log.Fatal(err)
 		}
 		defer bot.db.Close()
+		if err := bot.loadSession(); err != nil {
+			log.Fatal(err)
+		}
 	}
 	if err := bot.run(); err != nil {
 		log.Fatal(err)

@@ -102,6 +102,9 @@ func (b *Bot) post(message string, buttons [][]InlineKeyboardButton) error {
 
 const helpText = `<b>GitHub commit alerts</b>
 
+/connect — sign in on GitHub
+/disconnect — forget GitHub login
+/cancel — stop a pending sign-in
 /watch owner/repo [branch] — start at the current commit
 /latest owner/repo [branch] — preview a commit
 /list — list watches
@@ -135,6 +138,17 @@ func (b *Bot) handle(msg Message) error {
 		return nil
 	}
 	switch cmd {
+	case "/connect":
+		return b.connect()
+	case "/cancel":
+		b.pending = nil
+		return b.post("Stopped waiting for GitHub sign-in.", nil)
+	case "/disconnect":
+		b.pending = nil
+		if err := b.forgetSession(); err != nil {
+			return err
+		}
+		return b.post("Forgot the GitHub login on this server. Watches and any tokens in .env are unchanged. To revoke access, open GitHub settings.", [][]InlineKeyboardButton{{{Text: "GitHub settings", URL: "https://github.com/settings/apps/authorizations"}}})
 	case "/start", "/help":
 		return b.post(helpText, nil)
 	case "/settings":

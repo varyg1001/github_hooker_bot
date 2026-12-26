@@ -11,12 +11,13 @@ import (
 )
 
 type MainConfig struct {
-	BotToken     string
-	ChatId       string
-	Sleep        int
-	GithubToken  string
-	GithubTokens map[string]string
-	DatabasePath string
+	BotToken       string
+	ChatId         string
+	Sleep          int
+	GithubClientID string
+	GithubToken    string
+	GithubTokens   map[string]string
+	DatabasePath   string
 }
 
 var tokenPattern = regexp.MustCompile(`^[0-9]+:[a-zA-Z0-9_-]+$`)
@@ -59,7 +60,7 @@ func parseConfig(values map[string]string, environ []string) (MainConfig, error)
 		values[key] = value
 	}
 	config := MainConfig{BotToken: values["TELEGRAM_BOT_TOKEN"], ChatId: values["TELEGRAM_CHAT_ID"], Sleep: 300,
-		GithubToken: values["GITHUB_TOKEN"], GithubTokens: make(map[string]string), DatabasePath: values["DATABASE_PATH"]}
+		GithubClientID: values["GITHUB_CLIENT_ID"], GithubToken: values["GITHUB_TOKEN"], GithubTokens: make(map[string]string), DatabasePath: values["DATABASE_PATH"]}
 	if !tokenPattern.MatchString(config.BotToken) {
 		return config, errors.New("set TELEGRAM_BOT_TOKEN in .env to the token from BotFather")
 	}

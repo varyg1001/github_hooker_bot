@@ -61,6 +61,11 @@ func initDatabase(db *sql.DB, owner, legacy string) error {
  )`); err != nil {
 		return err
 	}
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS github_login (
+        id INTEGER PRIMARY KEY CHECK(id=1), session TEXT NOT NULL
+    )`); err != nil {
+		return err
+	}
 	var saved string
 	err = tx.QueryRow("SELECT chat_id FROM installation WHERE id=1").Scan(&saved)
 	switch {

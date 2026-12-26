@@ -49,18 +49,26 @@ func validBranch(branch string) bool {
 	return len(branch) <= 200 && !strings.ContainsAny(branch, " \r\n\t")
 }
 
-func (b *Bot) github(repo, path, etag string, result any) (string, error) {
+func (b *Bot) repoToken(repo string) string {
 	owner, _, _ := strings.Cut(repo, "/")
 	token := b.config.GithubTokens[owner]
 	if token == "" {
 		token = b.config.GithubToken
 	}
+	return token
+}
+
+func (b *Bot) github(repo, path, etag string, result any) (string, error) {
+	return b.githubAPI(b.repoToken(repo), "repos/"+repo+"/"+path, etag, result)
+}
+
+func (b *Bot) githubAPI(token, path, etag string, result any) (string, error) {
 	if time.Now().Before(b.githubRetry[token]) {
 		return "", errRateLimit
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/repos/"+repo+"/"+path, nil)
+	req, err := http.NewRequestWithContext(ctx, "GET", "https://api.github.com/"+path, nil)
 	if err != nil {
 		return "", errors.New("invalid GitHub request")
 	}
@@ -136,7 +144,7 @@ func (w Watch) label() string {
 	if branch == "" {
 		branch = "default"
 	}
-	return fmt.Sprintf("<b>%s</b> · <code>%s</code>", w.Repo, html.EscapeString(branch))
+	return fmt.Sprintf(`<b><a href="https://github.com/%s">%s</a></b> · <code>%s</code>`, w.Repo, w.Repo, html.EscapeString(branch))
 }
 
 func short(text string, limit int) string {
@@ -147,7 +155,28 @@ func short(text string, limit int) string {
 	return html.EscapeString(text)
 }
 
+func (b *Bot) displayWatch(w Watch) Watch {
+	if w.Branch == "" {
+		var info repository
+		if _, err := b.githubAPI(b.repoToken(w.Repo), "repos/"+w.Repo, "", &info); err == nil && validBranch(info.DefaultBranch) {
+			w.Branch = info.DefaultBranch
+		}
+	}
+	return w
+}
+
+func (c Commit) author() string {
+	if c.Commit.Author.Name == "" {
+		return "Unknown"
+	}
+	return short(c.Commit.Author.Name, 42)
+}
+
 func (c Commit) line(repo string) string {
+	return c.subject(repo) + " — <i>" + c.author() + "</i>"
+}
+
+func (c Commit) subject(repo string) string {
 	if !shaPattern.MatchString(c.SHA) {
 		return "(invalid commit)"
 	}
@@ -155,11 +184,7 @@ func (c Commit) line(repo string) string {
 	if subject == "" {
 		subject = "(no subject)"
 	}
-	author := c.Commit.Author.Name
-	if author == "" {
-		author = "Unknown"
-	}
-	return fmt.Sprintf(`<a href="https://github.com/%s/commit/%s">%s</a> %s — <i>%s</i>`, repo, c.SHA, c.SHA[:7], short(subject, 140), short(author, 42))
+	return fmt.Sprintf(`<a href="https://github.com/%s/commit/%s">%s</a> %s`, repo, c.SHA, c.SHA[:7], short(subject, 140))
 }
 
 func (b *Bot) notify(w Watch, head Commit) error {
@@ -167,12 +192,16 @@ func (b *Bot) notify(w Watch, head Commit) error {
 	var diff Comparison
 	_, err := b.github(w.Repo, path, "", &diff)
 	if errors.Is(err, errNotFound) {
+		w = b.displayWatch(w)
 		return b.post(w.Destination, w.label()+"\nHistory unavailable. Current commit\n"+head.line(w.Repo), nil)
 	}
 	if err != nil {
 		return err
 	}
-	lines := []string{w.label()}
+	w = b.displayWatch(w)
+	base := "https://github.com/" + w.Repo
+	action := InlineKeyboardButton{Text: "Compare changes", URL: base + "/" + path}
+	lines := []string{w.label(), ""}
 	if diff.Status == "behind" {
 		lines = append(lines, "Branch moved back to", head.line(w.Repo))
 	} else {
@@ -186,18 +215,34 @@ func (b *Bot) notify(w Watch, head Commit) error {
 		if diff.Total == 1 {
 			title = "1 new commit"
 		}
-		lines = append(lines, title)
+		sameAuthor := diff.Total == len(diff.Commits)
+		for _, commit := range diff.Commits[1:] {
+			if commit.Commit.Author.Name != diff.Commits[0].Commit.Author.Name {
+				sameAuthor = false
+				break
+			}
+		}
+		if sameAuthor {
+			title = "<b>" + diff.Commits[0].author() + "</b> · " + title
+		}
+		if diff.Total == 1 {
+			action = InlineKeyboardButton{Text: "View commit", URL: base + "/commit/" + head.SHA}
+		}
+		lines = append(lines, title, "")
 		recent := diff.Commits[max(0, len(diff.Commits)-5):]
 		if diff.Total > len(recent) {
 			lines = append(lines, fmt.Sprintf("… %d earlier", diff.Total-len(recent)))
 		}
 		for _, commit := range recent {
-			lines = append(lines, commit.line(w.Repo))
+			if sameAuthor {
+				lines = append(lines, commit.subject(w.Repo))
+			} else {
+				lines = append(lines, commit.line(w.Repo))
+			}
 		}
 	}
-	base := "https://github.com/" + w.Repo
 	return b.post(w.Destination, strings.Join(lines, "\n"), [][]InlineKeyboardButton{{
-		{Text: "🔗 Repository", URL: base}, {Text: "Compare changes", URL: base + "/" + path},
+		action, {Text: "Repository", URL: base},
 	}})
 }
 
@@ -232,6 +277,9 @@ func (b *Bot) poll() error {
 		return err
 	}
 	for _, w := range watches {
+		if w.Paused {
+			continue
+		}
 		updated, err := b.check(w)
 		if err != nil {
 			log.Printf("[WARNING] %s: %v", w.Repo, err)

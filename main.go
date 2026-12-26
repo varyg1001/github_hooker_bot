@@ -11,6 +11,7 @@ import (
 )
 
 type Bot struct {
+	menus         map[string]*menu
 	config        MainConfig
 	db            *sql.DB
 	client        *http.Client
@@ -61,7 +62,7 @@ func (b *Bot) run() error {
 			continue
 		}
 		for _, update := range updates {
-			if err := b.handle(update.Message); err != nil {
+			if err := b.handleUpdate(update); err != nil {
 				log.Printf("[ERROR] %v", err)
 			}
 			offset = update.ID + 1

@@ -259,8 +259,14 @@ func TestAccessFailureIsolation(t *testing.T) {
 
 func TestCommands(t *testing.T) {
 	calls := 0
-	var answer string
-	b := testBot(t, func(r *http.Request) *http.Response { calls++; return response(200, "["+item("a")+"]") }, func(v url.Values) int { answer = v.Get("text"); return 200 })
+	var answer, markup string
+	b := testBot(t, func(r *http.Request) *http.Response {
+		if r.URL.Path == "/repos/x/y" {
+			return response(200, `{"default_branch":"trunk"}`)
+		}
+		calls++
+		return response(200, "["+item("a")+"]")
+	}, func(v url.Values) int { answer = v.Get("text"); markup = v.Get("reply_markup"); return 200 })
 	for _, cmd := range []string{"/watch x/..", "/watch invalid", "/watch x/y/a", "/latest x/y?param", "/watch a/b c d"} {
 		checkErr(t, b.handle(command(cmd)))
 		if !strings.Contains(answer, "Usage") {
@@ -268,13 +274,16 @@ func TestCommands(t *testing.T) {
 		}
 	}
 	checkErr(t, b.handle(command("/latest x/y")))
+	if !strings.Contains(answer, "trunk") {
+		t.Fatal("missing default branch")
+	}
 	if len(getWatches(t, b)) != 0 {
 		t.Fatal("preview added subscription")
 	}
 	checkErr(t, b.handle(command("/watch x/y")))
 	checkErr(t, b.handle(command("/watch X/Y")))
 	checkErr(t, b.handle(command("/listintegrations")))
-	if !strings.Contains(answer, "x/y") || calls != 2 || len(getWatches(t, b)) != 1 {
+	if !strings.Contains(markup, "x/y") || !strings.Contains(answer, "1 watching") || calls != 2 || len(getWatches(t, b)) != 1 {
 		t.Fatal(answer)
 	}
 	checkErr(t, b.handle(command("/unwatch x/y")))

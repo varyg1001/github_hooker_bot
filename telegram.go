@@ -13,8 +13,9 @@ import (
 const telegramAPI = "https://api.telegram.org/bot%s/%s"
 
 type InlineKeyboardButton struct {
-	Text string `json:"text"`
-	URL  string `json:"url"`
+	Text         string `json:"text"`
+	URL          string `json:"url,omitempty"`
+	CallbackData string `json:"callback_data,omitempty"`
 }
 
 type InlineKeyboardMarkup struct {
@@ -22,18 +23,21 @@ type InlineKeyboardMarkup struct {
 }
 
 type Update struct {
-	ID      int64   `json:"update_id"`
-	Message Message `json:"message"`
+	ID       int64          `json:"update_id"`
+	Callback *CallbackQuery `json:"callback_query"`
+	Message  Message        `json:"message"`
 }
 
 type Message struct {
+	ID         int64           `json:"message_id"`
 	Text       string          `json:"text"`
 	ThreadID   int64           `json:"message_thread_id"`
 	IsTopic    bool            `json:"is_topic_message"`
 	SenderChat json.RawMessage `json:"sender_chat"`
 	Chat       struct {
-		ID   int64  `json:"id"`
-		Type string `json:"type"`
+		ID    int64  `json:"id"`
+		Type  string `json:"type"`
+		Title string `json:"title"`
 	} `json:"chat"`
 	From struct {
 		ID int64 `json:"id"`
@@ -72,7 +76,7 @@ func (b *Bot) telegram(method string, params url.Values) (json.RawMessage, error
 
 func (b *Bot) getUpdates(offset int64, timeout int) ([]Update, error) {
 	data, err := b.telegram("getUpdates", url.Values{
-		"offset": {strconv.FormatInt(offset, 10)}, "timeout": {strconv.Itoa(timeout)}, "allowed_updates": {`["message"]`},
+		"offset": {strconv.FormatInt(offset, 10)}, "timeout": {strconv.Itoa(timeout)}, "allowed_updates": {`["message","callback_query"]`},
 	})
 	if err != nil {
 		return nil, err
@@ -85,32 +89,54 @@ func (b *Bot) getUpdates(offset int64, timeout int) ([]Update, error) {
 }
 
 func (b *Bot) post(dest Destination, message string, buttons [][]InlineKeyboardButton) error {
+	_, err := b.sendOrEdit(dest, 0, message, buttons)
+	return err
+}
+
+func (b *Bot) sendOrEdit(dest Destination, id int64, message string, buttons [][]InlineKeyboardButton) (int64, error) {
 	if b.config.OwnerID == "" || (dest.ChatID != b.config.OwnerID && !validID(dest.ChatID, false)) || dest.TopicID < 0 {
-		return errors.New("invalid Telegram destination")
+		return 0, errors.New("invalid Telegram destination")
 	}
 	params := url.Values{
 		"chat_id": {dest.ChatID}, "text": {message}, "parse_mode": {"HTML"},
 		"link_preview_options": {`{"is_disabled":true}`},
 	}
-	if dest.TopicID > 0 {
+	method := "sendMessage"
+	if id > 0 {
+		method = "editMessageText"
+		params.Set("message_id", strconv.FormatInt(id, 10))
+	} else if dest.TopicID > 0 {
 		params.Set("message_thread_id", strconv.FormatInt(dest.TopicID, 10))
 	}
 	if len(buttons) > 0 {
 		markup, err := json.Marshal(InlineKeyboardMarkup{InlineKeyboard: buttons})
 		if err != nil {
-			return err
+			return 0, err
 		}
 		params.Set("reply_markup", string(markup))
 	}
-	_, err := b.telegram("sendMessage", params)
-	return err
+	data, err := b.telegram(method, params)
+	if err != nil {
+		return 0, err
+	}
+	if id == 0 && len(buttons) > 0 {
+		var result struct {
+			ID int64 `json:"message_id"`
+		}
+		if err := json.Unmarshal(data, &result); err != nil {
+			return 0, err
+		}
+		id = result.ID
+	}
+	return id, nil
 }
 
 const helpText = `<b>GitHub commit alerts</b>
 
 /watch owner/repo [branch] — start at the current commit
 /latest owner/repo [branch] — preview a commit
-/list — list watches
+/list — manage repositories and settings
+/list keyword — find a repository
 /unwatch owner/repo [branch] — stop alerts
 /settings — show polling settings
 
@@ -171,45 +197,21 @@ func (b *Bot) handle(msg Message) error {
 			dest = b.config.DefaultChat
 		}
 	}
-	label := fmt.Sprintf("Chat <code>%s</code>", dest.ChatID)
-	if dest.TopicID > 0 {
-		label += fmt.Sprintf(" · topic <code>%d</code>", dest.TopicID)
-	}
 	reply := func(text string) error { return b.post(origin, text, nil) }
 	switch cmd {
 	case "/start", "/help":
-		return reply(helpText + "\n\nAlert destination: " + label)
+		if cmd == "/start" && private && len(args) == 2 && strings.HasPrefix(args[1], "m-") {
+			return b.openPrivate(args[1])
+		}
+		return reply(helpText)
 	case "/id":
 		return reply(fmt.Sprintf("Chat <code>%s</code> · topic <code>%d</code>", origin.ChatID, origin.TopicID))
-	case "/settings":
-		watches, err := b.watches(&dest)
-		if err != nil {
-			return err
+	case "/list", "/listintegrations", "/settings":
+		m := &menu{bot: b, view: origin, dest: dest, title: msg.Chat.Title}
+		if cmd == "/settings" {
+			return m.settings()
 		}
-		return reply(fmt.Sprintf(label+"\nChecking %d watches every %d seconds. Edit .env and restart to change the interval.", len(watches), b.config.Sleep))
-	case "/list", "/listintegrations":
-		watches, err := b.watches(&dest)
-		if err != nil {
-			return err
-		}
-		if len(watches) == 0 {
-			return reply(label + "\nNo watches. Try <code>/watch owner/repo</code>.")
-		}
-		text := label + "\n"
-		for _, w := range watches {
-			if len(text) > 2400 {
-				if err := reply(text); err != nil {
-					return err
-				}
-				text = ""
-			}
-			text += w.label()
-			if w.AccessError {
-				text += " ⚠️ Check access"
-			}
-			text += "\n"
-		}
-		return reply(text)
+		return m.home(0, strings.Join(args[1:], " "), "")
 	case "/newintegration":
 		cmd = "/watch"
 	case "/delintegration":
@@ -231,18 +233,14 @@ func (b *Bot) handle(msg Message) error {
 	}
 
 	if cmd == "/unwatch" {
-		result, err := b.db.Exec("DELETE FROM watches WHERE chat_id=? AND topic_id=? AND repo=? AND branch=?", dest.ChatID, dest.TopicID, w.Repo, w.Branch)
+		removed, err := b.removeWatch(w)
 		if err != nil {
 			return err
 		}
-		n, err := result.RowsAffected()
-		if err != nil {
-			return err
-		}
-		if n == 0 {
+		if !removed {
 			return reply("No watch for " + w.label())
 		}
-		return reply("Stopped watching " + w.label())
+		return reply("Stopped watching " + b.displayWatch(w).label())
 	}
 	if cmd == "/watch" {
 		var exists bool
@@ -250,7 +248,7 @@ func (b *Bot) handle(msg Message) error {
 			return err
 		}
 		if exists {
-			return reply("Already watching " + w.label())
+			return reply("Already watching " + b.displayWatch(w).label())
 		}
 	}
 	head, etag, err := b.latest(w)
@@ -258,11 +256,11 @@ func (b *Bot) handle(msg Message) error {
 		return reply("Could not read " + w.label() + " (" + err.Error() + ").")
 	}
 	if cmd == "/latest" {
-		return reply(w.label() + "\n" + head.line(w.Repo))
+		return reply(b.displayWatch(w).label() + "\n\n" + head.line(w.Repo))
 	}
 	w.SHA, w.ETag = head.SHA, etag
 	if _, err := b.db.Exec(insertWatch, dest.ChatID, dest.TopicID, w.Repo, w.Branch, w.SHA, w.ETag, false); err != nil {
 		return err
 	}
-	return reply(label + "\nWatching " + w.label() + " from\n" + head.line(w.Repo))
+	return reply("Watching " + b.displayWatch(w).label() + "\n\n" + head.line(w.Repo))
 }

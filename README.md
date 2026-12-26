@@ -2,7 +2,7 @@
 
 A self-hosted Telegram bot for tracking commits across public and private GitHub repositories. Run one Go binary or Docker container for your Telegram account, groups and forum topics. It only needs outbound HTTPS.
 
-Send `/watch varyg1001/nyaa-rss-to-tg` to follow the default branch. The bot confirms the current commit and sends a summary when the branch changes.
+Send `/list` in the chat or topic where you want alerts. Choose **+ Add repository**, select a repository and pick a branch. You can also use `/watch varyg1001/nyaa-rss-to-tg` to follow the default branch directly.
 
 > **example/api** · `main`
 >
@@ -10,7 +10,7 @@ Send `/watch varyg1001/nyaa-rss-to-tg` to follow the default branch. The bot con
 > `31d757c` Fix config reload — Alex<br>
 > `481fa70` Update the Docker example — Sam
 
-Each summary links to individual commits and has buttons for the repository and comparison. It shows the latest five subjects for larger batches.
+Each summary links to individual commits and has buttons for the repository and either a single commit or a comparison. It shows the latest five subjects for larger batches.
 
 ## Quick start
 
@@ -46,6 +46,17 @@ go run .
 
 Stop the process with Ctrl+C and run `go run .` again after editing `.env`. To produce a standalone binary, run `CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" .`.
 
+## Repository menu
+
+Send `/list` to see subscriptions for the current destination. The buttons expire after five minutes of inactivity or a restart. Send `/list` again to get a fresh menu.
+
+- **+ Add repository** combines the [repositories GitHub lists](https://docs.github.com/en/rest/repos/repos#list-repositories-for-the-authenticated-user) for all configured tokens, eight per page. A check mark means that at least one branch is already watched here. Use `/list keyword` to filter by owner or repository name. Search terms you type in a group are visible to its members.
+- **Follow default** tracks the repository's default branch even if it changes. Picking a branch by name pins the watch to that branch. Select a watched repository in the picker to add another branch.
+- **Select an existing watch** on the first screen to change branch, pause, resume or unwatch. Changing branches starts from the new branch's current commit. Paused watches skip polling. Resuming skips commits made during the pause.
+- **Settings** controls menu visibility for the whole group. Private is the default. Group mode requires confirmation because members can see the names of private repositories in the picker. Only the owner can operate the buttons. Switching back to Private invalidates open menus but cannot recall names already shown.
+
+In private mode, only current subscriptions appear on the group's list. Tap a button and press **Start** in your DM if Telegram prompts you. The bot remembers the original group and topic, even when your configured default is different. Once you select a branch, the bot confirms it in the target chat. The group setting persists in SQLite and needs no environment variable.
+
 ## Groups and topics
 
 Only the configured owner can run commands. Add the bot to a group where it can send messages. Send commands from your personal account, with anonymous admin mode off. In a group, address the bot explicitly, replacing `YourBot` with its actual username.
@@ -61,7 +72,7 @@ Only the configured owner can run commands. Add the bot to a group where it can 
 - **Private chat** — by default, watches stay private. To manage one group from your DM, set `TELEGRAM_CHAT_ID` to its negative ID and optionally set `TELEGRAM_TOPIC_ID` to the topic number. Leave the topic blank for a regular group or the general chat. Restart after editing the config.
 - **Private override** — when a default group is configured, use `/watch owner/repo --here`, `/list --here` and `/unwatch owner/repo --here` in your DM for private subscriptions. Existing private watches remain private after upgrading. Changing the default never moves a saved subscription.
 
-Command replies, including `/latest`, go back to the chat or topic where you sent them. In a DM use `/settings` to check the destination for new alerts. Group members can see commit details even if they cannot open the repository on GitHub. Check the audience before watching a private repository.
+Command replies, including `/latest`, go back to the chat or topic where you sent them. Menus opened privately for a group show the group name or “Default group” and the topic number where applicable. Group members can see commit details even if they cannot open the repository on GitHub. Check the audience before watching a private repository.
 
 ## Test a private repository
 
@@ -103,10 +114,10 @@ Copy the old `bot_token`, private `chat_id` and `sleep` values into `TELEGRAM_BO
 | --- | --- |
 | `/watch owner/repo [branch]` | Start following a branch from its current commit |
 | `/latest owner/repo [branch]` | Preview the latest commit without subscribing |
-| `/list` | Show subscriptions and access warnings |
+| `/list [keyword]` | Manage subscriptions or search available repositories |
 | `/unwatch owner/repo [branch]` | Remove the matching subscription |
 | `/id` | Show the current chat ID and topic number (0 for no topic) |
-| `/settings` | Show the alert destination, watch count and polling interval |
+| `/settings` | Show the polling interval and menu visibility |
 | `/help` | Show usage |
 
 You can also paste a GitHub repository URL in place of `owner/repo`. Branch names are case-sensitive. Omit the branch to track the repository's default branch. Use the same form when removing a watch. The aliases `/newintegration`, `/listintegrations` and `/delintegration` work too.
@@ -118,7 +129,7 @@ The bot uses [Telegram long polling](https://core.telegram.org/bots/api#getupdat
 - Each watch checks its branch tip and compares changes since the last delivered commit. Multiple pushes between checks produce one summary. A push undone before the next check may be missed.
 - Subscriptions and commit IDs persist in SQLite. A failed alert is retried on a later check. If Telegram accepts a send but the process stops before saving, a duplicate is possible.
 - A missing branch or revoked token triggers one warning until access returns. For a renamed repository, remove the old watch and add the new name.
-- Anonymous requests share a [60 requests per hour per IP budget](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). At five-minute intervals, four watches use about 48 checks per hour, plus comparisons and commands. Increase `GITHUB_POLL_INTERVAL` or configure tokens for larger sets.
+- Resolving the default branch name for a message takes an additional metadata request. Anonymous requests share a [60 requests per hour per IP budget](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). At five-minute intervals, four watches use about 48 checks per hour, plus comparisons and commands. Increase `GITHUB_POLL_INTERVAL` or configure tokens for larger sets.
 
 ## Development
 

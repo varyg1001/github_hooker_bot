@@ -22,6 +22,7 @@ type Watch struct {
 	Branch      string      `json:"branch"`
 	SHA         string      `json:"sha"`
 	ETag        string      `json:"etag,omitempty"`
+	Paused      bool        `json:"-"`
 	AccessError bool        `json:"access_error,omitempty"`
 }
 
@@ -62,6 +63,11 @@ func initDatabase(db *sql.DB, owner, legacy string) error {
 		return err
 	}
 	if err := migrateWatches(tx, owner); err != nil {
+		return err
+	}
+	if _, err = tx.Exec(`CREATE TABLE IF NOT EXISTS menu_settings (
+        chat_id TEXT PRIMARY KEY, group_mode INTEGER NOT NULL DEFAULT 0
+    )`); err != nil {
 		return err
 	}
 	var saved string
@@ -110,6 +116,14 @@ func migrateWatches(tx *sql.Tx, owner string) error {
 			return err
 		}
 	}
+	var hasPause bool
+	if err := tx.QueryRow("SELECT EXISTS(SELECT 1 FROM pragma_table_info('watches') WHERE name='paused')").Scan(&hasPause); err != nil {
+		return err
+	}
+	if !hasPause {
+		_, err := tx.Exec("ALTER TABLE watches ADD COLUMN paused INTEGER NOT NULL DEFAULT 0")
+		return err
+	}
 	return nil
 }
 
@@ -149,7 +163,7 @@ func (w Watch) valid() bool {
 }
 
 func (b *Bot) watches(dest *Destination) ([]Watch, error) {
-	query := "SELECT chat_id,topic_id,repo,branch,sha,etag,access_error FROM watches"
+	query := "SELECT chat_id,topic_id,repo,branch,sha,etag,access_error,paused FROM watches"
 	var args []any
 	if dest != nil {
 		query += " WHERE chat_id=? AND topic_id=?"
@@ -163,7 +177,7 @@ func (b *Bot) watches(dest *Destination) ([]Watch, error) {
 	var watches []Watch
 	for rows.Next() {
 		var w Watch
-		if err := rows.Scan(&w.Destination.ChatID, &w.Destination.TopicID, &w.Repo, &w.Branch, &w.SHA, &w.ETag, &w.AccessError); err != nil {
+		if err := rows.Scan(&w.Destination.ChatID, &w.Destination.TopicID, &w.Repo, &w.Branch, &w.SHA, &w.ETag, &w.AccessError, &w.Paused); err != nil {
 			return nil, err
 		}
 		if !w.valid() {
@@ -172,4 +186,19 @@ func (b *Bot) watches(dest *Destination) ([]Watch, error) {
 		watches = append(watches, w)
 	}
 	return watches, rows.Err()
+}
+
+func (b *Bot) groupMenu(chat string) (bool, error) {
+	var enabled bool
+	err := b.db.QueryRow("SELECT EXISTS(SELECT 1 FROM menu_settings WHERE chat_id=? AND group_mode=1)", chat).Scan(&enabled)
+	return enabled, err
+}
+
+func (b *Bot) removeWatch(w Watch) (bool, error) {
+	result, err := b.db.Exec("DELETE FROM watches WHERE chat_id=? AND topic_id=? AND repo=? AND branch=?", w.Destination.ChatID, w.Destination.TopicID, w.Repo, w.Branch)
+	if err != nil {
+		return false, err
+	}
+	n, err := result.RowsAffected()
+	return n > 0, err
 }

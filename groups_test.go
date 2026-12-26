@@ -66,6 +66,9 @@ func TestRoutingAndIsolation(t *testing.T) {
 	failTopic := false
 	var sent []url.Values
 	b := testBotAnyChat(t, func(r *http.Request) *http.Response {
+		if r.URL.Path == "/repos/private/repo" {
+			return response(200, `{"default_branch":"main"}`)
+		}
 		if strings.Contains(r.URL.Path, "/compare/") {
 			return response(200, `{"status":"ahead","total_commits":1,"commits":[`+item("b")+"]}")
 		}
@@ -127,7 +130,7 @@ func TestRoutingAndIsolation(t *testing.T) {
 	want := map[string]bool{"-1001234567890/18": true, "-555/": true, "42/": true}
 	for _, v := range sent {
 		key := v.Get("chat_id") + "/" + v.Get("message_thread_id")
-		if !want[key] || !strings.Contains(v.Get("text"), "1 new commit") {
+		if !want[key] || !strings.Contains(v.Get("text"), "1 new commit") || !strings.Contains(v.Get("text"), "<code>main</code>") || !strings.Contains(v.Get("reply_markup"), "View commit") {
 			t.Fatal("unexpected delivery", key)
 		}
 		delete(want, key)

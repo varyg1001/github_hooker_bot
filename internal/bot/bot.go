@@ -101,44 +101,34 @@ func (b *Bot) Close() error {
 
 func (b *Bot) Run() error {
 	username, err := b.startProfile()
-	if err != nil {
-		if b.baseContext().Err() != nil {
-			log.Print("Shutting down")
-			return nil
+	if err == nil {
+		b.username = strings.ToLower(username)
+		log.Printf("Started @%s", username)
+		if err := b.registerCommands(); err != nil {
+			log.Printf("[WARNING] Failed to register Telegram commands: %v", err)
 		}
-		return err
+		if b.config.OwnerID == "" {
+			log.Print("Setup only. Send /start privately, set TELEGRAM_OWNER_ID and restart.")
+		}
+		err = b.loop()
 	}
-	b.username = strings.ToLower(username)
-	log.Printf("Started @%s", username)
-	if err := b.registerCommands(); err != nil {
-		log.Printf("[WARNING] Failed to register Telegram commands: %v", err)
+	if b.baseContext().Err() != nil {
+		log.Print("Shutting down")
+		return nil
 	}
-	if b.config.OwnerID == "" {
-		log.Print("Setup only. Send /start privately, set TELEGRAM_OWNER_ID and restart.")
-	}
+	return err
+}
 
+// loop alternates GitHub polls with Telegram long polling until the context ends.
+func (b *Bot) loop() error {
 	var offset int64
 	var nextCheck time.Time
-	for {
-		if b.baseContext().Err() != nil {
-			log.Print("Shutting down")
-			return nil
-		}
-		if delay := time.Until(b.telegramRetry); delay > 0 {
-			if !b.sleep(delay) {
-				log.Print("Shutting down")
-				return nil
-			}
-		}
+	for b.sleep(time.Until(b.telegramRetry)) {
 		if time.Now().After(nextCheck) {
 			if b.config.OwnerID != "" {
 				if err := b.poll(); err != nil {
 					return err
 				}
-			}
-			if b.baseContext().Err() != nil {
-				log.Print("Shutting down")
-				return nil
 			}
 			if time.Now().Before(b.telegramRetry) {
 				nextCheck = b.telegramRetry
@@ -150,14 +140,9 @@ func (b *Bot) Run() error {
 		timeout := max(1, min(25, int(time.Until(nextCheck).Seconds())))
 		updates, err := b.getUpdates(offset, timeout)
 		if err != nil {
-			if b.baseContext().Err() != nil {
-				log.Print("Shutting down")
-				return nil
-			}
-			log.Printf("[ERROR] %v", err)
-			if !b.sleep(5 * time.Second) {
-				log.Print("Shutting down")
-				return nil
+			if b.baseContext().Err() == nil {
+				log.Printf("[ERROR] %v", err)
+				b.sleep(5 * time.Second)
 			}
 			continue
 		}
@@ -171,4 +156,5 @@ func (b *Bot) Run() error {
 			}
 		}
 	}
+	return nil
 }

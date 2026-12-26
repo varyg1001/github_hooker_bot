@@ -27,25 +27,7 @@ Set `TELEGRAM_BOT_TOKEN` in `.env`. Set `TELEGRAM_OWNER_ID` to your positive Tel
 
 ### Docker Compose
 
-This repository includes a hardened [`docker-compose.yml`](docker-compose.yml):
-
-```yaml
-services:
-  github_hooker_bot:
-    build: .
-    image: github_hooker_bot:latest
-    container_name: github_hooker_bot
-    env_file: .env
-    volumes:
-      - ./data:/app/data:Z
-    user: "${BOT_UID:-1000}:${BOT_GID:-1000}"
-    read_only: true
-    cap_drop:
-      - ALL
-    security_opt:
-      - no-new-privileges:true
-    restart: unless-stopped
-```
+The included [`docker-compose.yml`](docker-compose.yml) runs the container read-only, without Linux capabilities, as an unprivileged user.
 
 ```sh
 docker compose up -d --build
@@ -183,8 +165,6 @@ Minimal private DM setup:
 TELEGRAM_BOT_TOKEN=123456789:replace-with-botfather-token
 TELEGRAM_OWNER_ID=123456789
 GITHUB_TOKEN=github_pat_replace_me
-GITHUB_POLL_INTERVAL=300
-DATABASE_PATH=data/github_hooker_bot.db
 ```
 
 Group or forum topic default with multiple GitHub tokens:
@@ -197,11 +177,9 @@ TELEGRAM_TOPIC_ID=42
 GITHUB_TOKEN=github_pat_default
 GITHUB_TOKEN_1=github_pat_extra
 GITHUB_TOKEN_MY_ORG=github_pat_org
-GITHUB_POLL_INTERVAL=300
-DATABASE_PATH=data/github_hooker_bot.db
-BOT_UID=1000
-BOT_GID=1000
 ```
+
+Unset variables use the defaults in the table above.
 
 ### Automatic GitHub token selection
 
@@ -213,7 +191,7 @@ If there is no saved preference, the bot tries credentials that listed the repos
 
 On access errors, the bot tries other configured tokens once each. If an anonymous read hits GitHub's IP rate limit, the bot falls back to configured `GITHUB_TOKEN_*` credentials. Rate limits on an authenticated token and network errors do not trigger credential switching. If a repository appears in the menu but still returns 404, verify that a token covers that repository, has **Contents → Read-only**, and has any required organization approval.
 
-Never paste tokens into Telegram. The bot sends commit subjects, author names, branch names and links to Telegram, including for private projects. Keep the environment file and data directory private.
+Never paste tokens into Telegram. The bot sends commit subjects, author names, branch names and links to Telegram, including for private projects. It never sends commit author emails. The bot creates its database files readable only by its own user. Keep the environment file and data directory private.
 
 ## Commands
 
@@ -251,7 +229,7 @@ The bot uses [Telegram long polling](https://core.telegram.org/bots/api#getupdat
 - Subscriptions and commit IDs persist in SQLite. A failed alert is retried on a later check. If Telegram accepts a send but the process stops before saving, a duplicate is possible.
 - A missing branch, revoked token, or moved/renamed repository (HTTP 301/308) triggers one warning until access returns. For a renamed repository, remove the old watch and add the new name.
 - Permanent Telegram delivery failures (such as the bot being kicked or a topic being deleted) automatically pause that watch and alert your private DM. When a regular group upgrades to a supergroup (`migrate_to_chat_id`), saved watches and menu settings migrate automatically.
-- Resolving the default branch name for a message takes an additional metadata request. Anonymous requests share a [60 requests per hour per IP budget](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). At five-minute intervals, four watches use about 48 checks per hour, plus comparisons and commands. Increase `GITHUB_POLL_INTERVAL` or configure tokens for larger sets.
+- Watches of the same branch in several chats share one GitHub request per check. Default branch names are cached for ten minutes. Anonymous requests share a [60 requests per hour per IP budget](https://docs.github.com/en/rest/using-the-rest-api/rate-limits-for-the-rest-api). At five-minute intervals, four watches use about 48 checks per hour, plus comparisons and commands. Increase `GITHUB_POLL_INTERVAL` or configure tokens for larger sets.
 
 ## Development
 

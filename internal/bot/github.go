@@ -245,14 +245,14 @@ func (b *Bot) notify(w Watch, head Commit) error {
 	path := "compare/" + w.SHA + "..." + head.SHA
 	var diff Comparison
 	_, err := b.github(w.Repo, path, "", &diff)
-	if errors.Is(err, errNotFound) || errors.Is(err, errInvalidRef) {
-		w = b.displayWatch(w)
-		return b.post(w.Destination, w.label()+"\nHistory unavailable. Current commit\n"+head.line(w.Repo), nil)
-	}
-	if err != nil {
+	if err != nil && !errors.Is(err, errNotFound) && !errors.Is(err, errInvalidRef) {
 		return err
 	}
 	w = b.displayWatch(w)
+	usable := diff.Status == "behind" || ((diff.Status == "ahead" || diff.Status == "diverged") && len(diff.Commits) > 0)
+	if err != nil || !usable {
+		return b.post(w.Destination, w.label()+"\nHistory unavailable. Current commit\n"+head.line(w.Repo), nil)
+	}
 	base := "https://github.com/" + w.Repo
 	action := InlineKeyboardButton{Text: "Compare changes", URL: base + "/" + path}
 	lines := []string{w.label(), ""}
@@ -260,9 +260,6 @@ func (b *Bot) notify(w Watch, head Commit) error {
 		action = InlineKeyboardButton{Text: "View commit", URL: base + "/commit/" + head.SHA}
 		lines = append(lines, "Branch moved back to", head.line(w.Repo))
 	} else {
-		if (diff.Status != "ahead" && diff.Status != "diverged") || len(diff.Commits) == 0 {
-			return b.post(w.Destination, w.label()+"\nHistory unavailable. Current commit\n"+head.line(w.Repo), nil)
-		}
 		if diff.Status == "diverged" {
 			lines = append(lines, "Branch history changed")
 		}
@@ -328,43 +325,15 @@ func (b *Bot) check(w Watch) (Watch, error) {
 		return w, err
 	}
 	if head.SHA != "" && head.SHA != w.SHA {
-		if err := b.notify(w, head); err != nil {
-			var te *telegramError
-			if errors.As(err, &te) && te.migrateTo < 0 && w.Destination.ChatID != b.config.OwnerID {
-				oldChat := w.Destination.ChatID
-				newChat := strconv.FormatInt(te.migrateTo, 10)
-				if migrateErr := b.migrateChat(oldChat, newChat); migrateErr != nil {
-					log.Printf("[WARNING] %s: failed to migrate chat %s to %s: %v", w.Repo, oldChat, newChat, migrateErr)
-				} else {
-					w.Destination.ChatID = newChat
-					if b.config.DefaultChat.ChatID == oldChat {
-						notice := fmt.Sprintf("Chat <code>%s</code> upgraded to supergroup <code>%s</code>. Update TELEGRAM_CHAT_ID in .env and restart.", html.EscapeString(oldChat), html.EscapeString(newChat))
-						if notifyErr := b.post(Destination{ChatID: b.config.OwnerID}, notice, nil); notifyErr != nil {
-							log.Printf("[WARNING] %s: failed to notify owner about migrated chat: %v", w.Repo, notifyErr)
-						}
-					}
-					if retryErr := b.notify(w, head); retryErr == nil {
-						w.SHA = head.SHA
-						w.ETag = etag
-						w.AccessError = false
-						return w, nil
-					} else {
-						err = retryErr
-					}
-				}
-			}
+		err := b.notify(w, head)
+		if moved, ok := b.followMigration(w, err); ok {
+			w = moved
+			err = b.notify(w, head)
+		}
+		if err != nil {
 			if isPermanentDestinationError(err) {
 				w.Paused = true
-				if w.Destination.ChatID != b.config.OwnerID {
-					notice := fmt.Sprintf("Paused alerts for %s in chat <code>%s</code>", w.label(), html.EscapeString(w.Destination.ChatID))
-					if w.Destination.TopicID > 0 {
-						notice += fmt.Sprintf(" · topic <code>%d</code>", w.Destination.TopicID)
-					}
-					notice += ": " + html.EscapeString(err.Error())
-					if notifyErr := b.post(Destination{ChatID: b.config.OwnerID}, notice, nil); notifyErr != nil {
-						log.Printf("[WARNING] %s: failed to notify owner about paused watch: %v", w.Repo, notifyErr)
-					}
-				}
+				b.reportPaused(w, err)
 			}
 			return w, err
 		}
@@ -373,6 +342,41 @@ func (b *Bot) check(w Watch) (Watch, error) {
 	w.ETag = etag
 	w.AccessError = false
 	return w, nil
+}
+
+// followMigration moves a group's watches when Telegram upgrades it to a supergroup.
+func (b *Bot) followMigration(w Watch, err error) (Watch, bool) {
+	var te *telegramError
+	if !errors.As(err, &te) || te.migrateTo >= 0 || w.Destination.ChatID == b.config.OwnerID {
+		return w, false
+	}
+	oldChat, newChat := w.Destination.ChatID, strconv.FormatInt(te.migrateTo, 10)
+	if err := b.migrateChat(oldChat, newChat); err != nil {
+		log.Printf("[WARNING] %s: failed to migrate chat %s to %s: %v", w.Repo, oldChat, newChat, err)
+		return w, false
+	}
+	if b.config.DefaultChat.ChatID == oldChat {
+		notice := fmt.Sprintf("Chat <code>%s</code> upgraded to supergroup <code>%s</code>. Update TELEGRAM_CHAT_ID in .env and restart.", oldChat, newChat)
+		if err := b.post(Destination{ChatID: b.config.OwnerID}, notice, nil); err != nil {
+			log.Printf("[WARNING] %s: failed to notify owner about migrated chat: %v", w.Repo, err)
+		}
+	}
+	w.Destination.ChatID = newChat
+	return w, true
+}
+
+func (b *Bot) reportPaused(w Watch, err error) {
+	if w.Destination.ChatID == b.config.OwnerID {
+		return
+	}
+	notice := fmt.Sprintf("Paused alerts for %s in chat <code>%s</code>", w.label(), w.Destination.ChatID)
+	if w.Destination.TopicID > 0 {
+		notice += fmt.Sprintf(" · topic <code>%d</code>", w.Destination.TopicID)
+	}
+	notice += ": " + html.EscapeString(err.Error())
+	if err := b.post(Destination{ChatID: b.config.OwnerID}, notice, nil); err != nil {
+		log.Printf("[WARNING] %s: failed to notify owner about paused watch: %v", w.Repo, err)
+	}
 }
 
 func (b *Bot) poll() error {

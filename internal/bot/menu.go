@@ -275,32 +275,35 @@ func (m *menu) discover(filter string) error {
 	for _, w := range watches {
 		watching[w.Repo] = true
 	}
-	var items []choice
-	var showPage func(*menu, int) error
-	pageNum := 0
-	previous := func(m *menu) error { return showPage(m, pageNum) }
+	list := &picker{text: text, previous: back}
 	for _, r := range repos {
 		name := r.FullName
 		if watching[name] {
 			name += " ✓"
 		}
-		items = append(items, button(name, func(m *menu) error { return m.pickBranch(r, nil, previous) }))
+		list.items = append(list.items, button(name, func(m *menu) error { return m.pickBranch(r, nil, list.reopen) }))
 	}
-	showPage = func(m *menu, p int) error {
-		pages := max(1, (len(items)+pageSize-1)/pageSize)
-		pageNum = max(0, min(p, pages-1))
-		rows := page(items, pageNum, showPage)
-		rows = append(rows, []choice{button("Back", back)})
-		return m.show(text, rows...)
-	}
-	return showPage(m, 0)
+	return list.show(m, 0)
 }
 
-func (m *menu) picker(text string, items []choice, n int, previous func(*menu) error) error {
-	rows := page(items, n, func(m *menu, p int) error { return m.picker(text, items, p, previous) })
-	rows = append(rows, []choice{button("Back", previous)})
-	return m.show(text, rows...)
+// A picker is a paged list with a Back button. It remembers its page so that
+// Back from a nested screen returns to the same place without refetching.
+type picker struct {
+	text     string
+	items    []choice
+	current  int
+	previous func(*menu) error
 }
+
+func (p *picker) show(m *menu, n int) error {
+	pages := max(1, (len(p.items)+pageSize-1)/pageSize)
+	p.current = max(0, min(n, pages-1))
+	rows := page(p.items, p.current, p.show)
+	rows = append(rows, []choice{button("Back", p.previous)})
+	return m.show(p.text, rows...)
+}
+
+func (p *picker) reopen(m *menu) error { return p.show(m, p.current) }
 
 func (m *menu) failure(err error) error {
 	return m.show("Unable to complete this action. "+html.EscapeString(err.Error()), []choice{button("Back", back)})
@@ -393,7 +396,8 @@ func (m *menu) pickBranch(repo repository, old *Watch, previous func(*menu) erro
 			return m.subscribe(Watch{Destination: m.dest, Repo: repo.FullName, Branch: branch}, old)
 		}))
 	}
-	return m.picker("<b>"+repo.FullName+"</b>\n\nSelect a branch", items, 0, previous)
+	list := &picker{text: "<b>" + repo.FullName + "</b>\n\nSelect a branch", items: items, previous: previous}
+	return list.show(m, 0)
 }
 
 func (m *menu) subscribe(w Watch, old *Watch) error {
